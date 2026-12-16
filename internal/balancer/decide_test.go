@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package balancer
+
+import "testing"
+
+const (
+	k200 = 200_000
+	m1   = 1_000_000
+)
+
+func slots(n, ctx int) []int {
+	s := make([]int, n)
+	for i := range s {
+		s[i] = ctx
+	}
+	return s
+}
+
+func TestDecide(t *testing.T) {
+	// "big": five 1M slots, one reserved. "small": one 1M and four 200k slots, one reserved.
+	big := func(free int) View {
+		return View{Name: "big", Healthy: true, Free: slots(free, m1), Reserve: 1, MaxCtx: m1}
+	}
+	small := func(free ...int) View {
+		return View{Name: "small", Healthy: true, Free: free, Reserve: 1, MaxCtx: m1}
+	}
+	down := func(v View) View { v.Healthy = false; return v }
+	pol := Policy{RejectSlack: 1.25, AllowDowngrade: true}
+
+	tests := []struct {
+		name   string
+		views  []View
+		req    Request
+		pol    *Policy
+		action Action
+		pick   string
+		reason string
+	}{
+		{"preferred has room", []View{big(5), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "big", ReasonPreferred},
+		{"preferred keeps last free slot for priority: spill", []View{big(1), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "small", ReasonSpill},
+		{"two free on preferred: still room", []View{big(2), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "big", ReasonPreferred},
+		{"preferred down: failover", []View{down(big(5)), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "small", ReasonFailover},
+		{"all full: queue", []View{big(1), small(k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Queue, "", ReasonAllBusy},
+		{"none healthy: queue", []View{down(big(5)), down(small(k200, k200))}, Request{PromptTokens: 10, NeedTokens: 20},
+			nil, Queue, "", ReasonNoHealthy},
+		{"size: only the 1M slot of small fits", []View{big(1), small(k200, k200, m1)}, Request{PromptTokens: 300_000, NeedTokens: 310_000},
+			nil, Route, "small", ReasonSpill},
+		{"size: small has only 200k slots free: queue", []View{big(1), small(k200, k200, k200)}, Request{PromptTokens: 300_000, NeedTokens: 310_000},
+			nil, Queue, "", ReasonAllBusy},
+		{"size: need clamped to the largest slot", []View{big(5), small(m1)}, Request{PromptTokens: 900_000, NeedTokens: 1_200_000},
+			nil, Route, "big", ReasonPreferred},
+		{"too large for every backend: reject", []View{big(5), small(m1)}, Request{PromptTokens: 1_300_000, NeedTokens: 1_300_000},
+			nil, Reject, "", ReasonTooLarge},
+		{"priority within reject slack: routed, not queued forever", []View{big(5), small(m1)}, Request{PromptTokens: 1_100_000, NeedTokens: 1_100_000, Priority: true},
+			nil, Route, "big", ReasonPriority},
+		{"priority within reject slack, only the largest backend can hold it", []View{{Name: "tiny", Healthy: true, Free: slots(2, k200), MaxCtx: k200}, big(5)}, Request{PromptTokens: 1_100_000, NeedTokens: 1_100_000, Priority: true},
+			nil, Route, "big", ReasonPriority},
+		{"within reject slack: queue-able, routed", []View{big(5), small(m1)}, Request{PromptTokens: 1_100_000, NeedTokens: 1_100_000},
+			nil, Route, "big", ReasonPreferred},
+		{"too large checked against down backends too", []View{down(big(5)), {Name: "s", Healthy: true, Free: slots(4, k200), Reserve: 1, MaxCtx: k200}},
+			Request{PromptTokens: 500_000, NeedTokens: 500_000}, nil, Queue, "", ReasonAllBusy},
+		{"unknown slot size never rejects", []View{{Name: "x", Healthy: true, Free: []int{0, 0}, MaxCtx: 0}}, Request{PromptTokens: 9_000_000, NeedTokens: 9_000_000},
+			nil, Route, "x", ReasonPreferred},
+		{"priority goes to preferred even when full", []View{big(0), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Priority: true},
+			nil, Route, "big", ReasonPriority},
+		{"priority never spills, ignores affinity", []View{big(1), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Priority: true, Affinity: "small"},
+			nil, Route, "big", ReasonPriority},
+		{"priority fails over when preferred is down", []View{down(big(5)), small()}, Request{PromptTokens: 1000, NeedTokens: 9000, Priority: true},
+			nil, Route, "small", ReasonPriority},
+		{"priority: skip a backend too small to hold the prompt", []View{{Name: "tiny", Healthy: true, Free: slots(4, 8000), MaxCtx: 8000}, big(0)},
+			Request{PromptTokens: 50_000, NeedTokens: 60_000, Priority: true}, nil, Route, "big", ReasonPriority},
+		{"affinity keeps a conversation on the less preferred backend", []View{big(5), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "small"},
+			nil, Route, "small", ReasonAffinity},
+		{"affinity without downgrade prefers the better backend", []View{big(5), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "small"},
+			&Policy{RejectSlack: 1.25}, Route, "big", ReasonPreferred},
+		{"affinity without downgrade still used when the better one is full", []View{big(1), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "small"},
+			&Policy{RejectSlack: 1.25}, Route, "small", ReasonAffinity},
+		{"affinity backend full: normal order", []View{big(5), small(k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "small"},
+			nil, Route, "big", ReasonPreferred},
+		{"affinity backend down: normal order", []View{big(5), down(small(m1, k200))}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "small"},
+			nil, Route, "big", ReasonPreferred},
+		{"affinity slot too small: normal order", []View{big(5), small(k200, k200)}, Request{PromptTokens: 300_000, NeedTokens: 300_000, Affinity: "small"},
+			nil, Route, "big", ReasonPreferred},
+		{"router max_inflight reached: spill", []View{{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, AtCap: true}, small(m1, k200)},
+			Request{PromptTokens: 1000, NeedTokens: 9000}, nil, Route, "small", ReasonSpill},
+		{"excluded after connect failure: next backend", []View{big(5), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Exclude: map[string]bool{"big": true}},
+			nil, Route, "small", ReasonFailover},
+		{"every healthy backend excluded: reject", []View{big(5), down(small(m1))}, Request{PromptTokens: 1000, NeedTokens: 9000, Exclude: map[string]bool{"big": true}},
+			nil, Reject, "", ReasonUnreachable},
+		{"zero reserve uses the last slot", []View{{Name: "a", Healthy: true, Free: []int{4096}, MaxCtx: 4096}}, Request{PromptTokens: 100, NeedTokens: 200},
+			nil, Route, "a", ReasonPreferred},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pol
+			if tc.pol != nil {
+				p = *tc.pol
+			}
+			d := Decide(tc.views, tc.req, p)
+			if d.Action != tc.action || d.Backend != tc.pick || d.Reason != tc.reason {
+				t.Fatalf("got %v %q %q, want %v %q %q", d.Action, d.Backend, d.Reason, tc.action, tc.pick, tc.reason)
+			}
+			if d.Action == Route && tc.views[d.Index].Name != d.Backend {
+				t.Fatalf("index %d does not match backend %q", d.Index, d.Backend)
+			}
+		})
+	}
+}
+
+func TestHysteresis(t *testing.T) {
+	tests := []struct {
+		name    string
+		start   bool
+		fall    int
+		rise    int
+		seq     string // o = ok, x = fail
+		healthy []bool // state after each step
+	}{
+		{"two failures do not flip", true, 3, 12, "xxo", []bool{true, true, true}},
+		{"three failures flip", true, 3, 12, "xxx", []bool{true, true, false}},
+		{"a success resets the fall count", true, 3, 2, "xxoxx", []bool{true, true, true, true, true}},
+		{"rise needs consecutive successes", false, 3, 3, "ooxooo", []bool{false, false, false, false, false, true}},
+		{"down then back", true, 2, 2, "xxoo", []bool{true, false, false, true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Hysteresis{Fall: tc.fall, Rise: tc.rise, Healthy: tc.start}
+			for i, c := range tc.seq {
+				prev := h.Healthy
+				changed := h.Observe(c == 'o')
+				if h.Healthy != tc.healthy[i] {
+					t.Fatalf("step %d: healthy=%v, want %v", i, h.Healthy, tc.healthy[i])
+				}
+				if changed != (prev != h.Healthy) {
+					t.Fatalf("step %d: changed=%v but state went %v -> %v", i, changed, prev, h.Healthy)
+				}
+			}
+		})
+	}
+}

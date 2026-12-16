@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package proxy_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xerootg/llm-router/internal/balancer"
+	"github.com/xerootg/llm-router/internal/config"
+	"github.com/xerootg/llm-router/internal/metrics"
+	"github.com/xerootg/llm-router/internal/proxy"
+)
+
+const (
+	pollKey = "poll-key"
+	vipKey  = "vip-key"
+	userKey = "user-key"
+)
+
+// fakeLlama imitates llama-server: /health, /slots (with API key) and a chat
+// endpoint that streams two SSE events with a gate between them.
+type fakeLlama struct {
+	name    string
+	ctxs    []int
+	srv     *httptest.Server
+	healthy atomic.Bool
+	// breakStream drops the connection after the first SSE event.
+	breakStream atomic.Bool
+	active      atomic.Int32
+	served      atomic.Int32
+
+	mu       sync.Mutex
+	gate     chan struct{}
+	canceled chan struct{}
+}
+
+func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
+	f := &fakeLlama{name: name, ctxs: ctxs, gate: make(chan struct{}), canceled: make(chan struct{}, 16)}
+	f.healthy.Store(true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		if !f.healthy.Load() {
+			http.Error(w, `{"error":"loading"}`, http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("GET /slots", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+pollKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		busy := int(f.active.Load())
+		var out []map[string]any
+		for i, c := range f.ctxs {
+			out = append(out, map[string]any{"id": i, "n_ctx": c, "is_processing": i < busy})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		f.active.Add(1)
+		defer f.active.Add(-1)
+		f.served.Add(1)
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("X-Fake", f.name)
+		if !req.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"backend":%q}`, f.name)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"n\":1}\n\n")
+		w.(http.Flusher).Flush()
+		if f.breakStream.Load() {
+			panic(http.ErrAbortHandler)
+		}
+		f.mu.Lock()
+		gate := f.gate
+		f.mu.Unlock()
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			f.canceled <- struct{}{}
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"n\":2}\n\ndata: [DONE]\n\n")
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeLlama) open() {
+	f.mu.Lock()
+	close(f.gate)
+	f.mu.Unlock()
+}
+
+type rig struct {
+	url  string
+	bal  *balancer.Balancer
+	reg  *metrics.Registry
+	logs *syncBuf
+}
+
+// syncBuf collects log output from several goroutines.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newRig(t *testing.T, extra string, urls ...string) *rig {
+	return newRigHealth(t, extra, "{interval: 20ms, timeout: 200ms, fall: 2, rise: 2}", urls...)
+}
+
+func newRigHealth(t *testing.T, extra, health string, urls ...string) *rig {
+	t.Helper()
+	var b strings.Builder
+	fmt.Fprintf(&b, "poll_api_key_env: POLL\nqueue: {max_size: 8, timeout: 3s}\nclients:\n  - {name: vip, key_sha256: %s, priority: true}\n%s\nbackends:\n",
+		config.HashKey(vipKey), extra)
+	for i, u := range urls {
+		fmt.Fprintf(&b, `  - name: b%d
+    url: %s
+    reserve_slots: 1
+    health: %s
+    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
+`, i, u, health)
+	}
+	cfg, err := config.Parse([]byte(b.String()), func(k string) string {
+		if k == "POLL" {
+			return pollKey
+		}
+		return ""
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuf{}
+	var lw io.Writer = logs
+	if testing.Verbose() {
+		lw = io.MultiWriter(logs, os.Stderr)
+	}
+	log := slog.New(slog.NewJSONHandler(lw, nil))
+	reg := metrics.New()
+	bal := balancer.New(cfg, log, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { bal.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
+	t.Cleanup(srv.Close)
+	r := &rig{url: srv.URL, bal: bal, reg: reg, logs: logs}
+	// Wait for the first /slots poll of every reachable backend.
+	eventually(t, func() bool {
+		for _, be := range bal.Status().Backends {
+			if be.CapacityMode != "slots" && be.PollError == "" {
+				return false
+			}
+		}
+		return true
+	})
+	return r
+}
+
+func eventually(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not met in time")
+}
+
+func chat(ctx context.Context, t *testing.T, url, key string, stream bool, content string) *http.Response {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":"m","stream":%v,"max_tokens":16,"messages":[{"role":"user","content":%q}]}`, stream, content)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func readEvent(t *testing.T, br *bufio.Reader) string {
+	t.Helper()
+	type res struct {
+		s   string
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		var sb strings.Builder
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				ch <- res{sb.String(), err}
+				return
+			}
+			if line == "\n" {
+				ch <- res{sb.String(), nil}
+				return
+			}
+			sb.WriteString(line)
+		}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("read event: %v", r.err)
+		}
+		return r.s
+	case <-time.After(2 * time.Second):
+		t.Fatal("event not delivered: the proxy buffers")
+	}
+	return ""
+}
+
+func TestStreamingIsNotBuffered(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("X-LLM-Router-Backend") != "b0" || resp.Header.Get("X-LLM-Router-Reason") != "preferred" {
+		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
+	}
+	br := bufio.NewReader(resp.Body)
+	// The first event must arrive while the backend still holds the second.
+	if ev := readEvent(t, br); ev != "data: {\"n\":1}\n" {
+		t.Fatalf("first event %q", ev)
+	}
+	a.open()
+	if ev := readEvent(t, br); ev != "data: {\"n\":2}\n" {
+		t.Fatalf("second event %q", ev)
+	}
+	if ev := readEvent(t, br); ev != "data: [DONE]\n" {
+		t.Fatalf("last event %q", ev)
+	}
+}
+
+// A stream that breaks after the upstream status was sent is logged with that
+// status, not 0.
+func TestBrokenStreamLogsUpstreamStatus(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	a.breakStream.Store(true)
+	r := newRig(t, "", a.srv.URL)
+	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var line map[string]any
+	eventually(t, func() bool {
+		for _, l := range strings.Split(r.logs.String(), "\n") {
+			if strings.Contains(l, `"msg":"request"`) {
+				return json.Unmarshal([]byte(l), &line) == nil
+			}
+		}
+		return false
+	})
+	if line["status"] != float64(200) || !strings.Contains(fmt.Sprint(line["error"]), "upstream stream") {
+		t.Fatalf("log line %v, want status 200 with an upstream stream error", line)
+	}
+}
+
+func TestClientDisconnectCancelsUpstream(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	resp := chat(ctx, t, r.url, userKey, true, "hi")
+	br := bufio.NewReader(resp.Body)
+	readEvent(t, br)
+	cancel()
+	resp.Body.Close()
+	select {
+	case <-a.canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream request was not canceled")
+	}
+	eventually(t, func() bool { return r.bal.Status().Backends[0].RouterInflight == 0 })
+}
+
+func TestSpillPriorityAndQueue(t *testing.T) {
+	// b0 has 2 slots, one reserved: one normal request fills it.
+	a := newFake(t, "a", 100000, 100000)
+	b := newFake(t, "b", 100000, 100000)
+	r := newRig(t, "", a.srv.URL, b.srv.URL)
+
+	first := chat(context.Background(), t, r.url, userKey, true, "one")
+	defer first.Body.Close()
+	readEvent(t, bufio.NewReader(first.Body))
+	if got := first.Header.Get("X-LLM-Router-Backend"); got != "b0" {
+		t.Fatalf("first went to %s", got)
+	}
+	second := chat(context.Background(), t, r.url, userKey, false, "two")
+	io.Copy(io.Discard, second.Body)
+	second.Body.Close()
+	if got := second.Header.Get("X-LLM-Router-Backend") + "/" + second.Header.Get("X-LLM-Router-Reason"); got != "b1/spill" {
+		t.Fatalf("second: %s, want b1/spill", got)
+	}
+	// A priority key is never spilled while b0 is healthy.
+	vip := chat(context.Background(), t, r.url, vipKey, false, "vip")
+	io.Copy(io.Discard, vip.Body)
+	vip.Body.Close()
+	if got := vip.Header.Get("X-LLM-Router-Backend") + "/" + vip.Header.Get("X-LLM-Router-Reason"); got != "b0/priority" {
+		t.Fatalf("vip: %s, want b0/priority", got)
+	}
+
+	// Fill b1 as well, then a third normal request queues until b0's stream ends.
+	hold := chat(context.Background(), t, r.url, userKey, true, "hold")
+	defer hold.Body.Close()
+	readEvent(t, bufio.NewReader(hold.Body))
+	if got := hold.Header.Get("X-LLM-Router-Backend"); got != "b1" {
+		t.Fatalf("hold went to %s", got)
+	}
+	got := make(chan *http.Response, 1)
+	go func() { got <- chat(context.Background(), t, r.url, userKey, false, "queued") }()
+	eventually(t, func() bool { return r.bal.Status().QueueNormal == 1 })
+	a.open()
+	io.Copy(io.Discard, first.Body)
+	select {
+	case q := <-got:
+		io.Copy(io.Discard, q.Body)
+		q.Body.Close()
+		if q.StatusCode != 200 || q.Header.Get("X-LLM-Router-Backend") != "b0" {
+			t.Fatalf("queued request: %d via %s", q.StatusCode, q.Header.Get("X-LLM-Router-Backend"))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued request never served")
+	}
+	b.open()
+
+	var m strings.Builder
+	_ = r.reg.Write(&m)
+	for _, want := range []string{
+		`llm_router_routed_total{backend="b1",reason="spill"} `,
+		`llm_router_routed_total{backend="b0",reason="priority"} 1`,
+		`llm_router_queued_total{reason="all_busy"} 1`,
+		`llm_router_backend_up{backend="b0"} 1`,
+	} {
+		if !strings.Contains(m.String(), want) {
+			t.Errorf("metrics missing %q", want)
+		}
+	}
+}
+
+func TestConnectRefusedGoesToNextBackend(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	b := newFake(t, "b", 100000, 100000)
+	// Health checks are slow and need 3 failures, so b0 still counts as healthy
+	// and only the connect retry can get the request to b1.
+	r := newRigHealth(t, "", "{interval: 1h, timeout: 200ms, fall: 3, rise: 2}", deadURL, b.srv.URL)
+	if !r.bal.Status().Backends[0].Healthy {
+		t.Fatal("b0 should still count as healthy")
+	}
+	resp := chat(context.Background(), t, r.url, userKey, false, "x")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); resp.StatusCode != 200 || got != "b1/failover" {
+		t.Fatalf("status %d via %s, want 200 via b1/failover", resp.StatusCode, got)
+	}
+	var m strings.Builder
+	_ = r.reg.Write(&m)
+	if !strings.Contains(m.String(), `llm_router_connect_retries_total{backend="b0"} 1`) {
+		t.Fatal("retry not counted")
+	}
+}
+
+func TestHealthFailoverAndTooLarge(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	b := newFake(t, "b", 100000, 100000, 100000)
+	r := newRig(t, "", a.srv.URL, b.srv.URL)
+	a.healthy.Store(false)
+	eventually(t, func() bool { return !r.bal.Status().Backends[0].Healthy })
+	resp := chat(context.Background(), t, r.url, userKey, false, "x")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/failover" {
+		t.Fatalf("got %s, want b1/failover", got)
+	}
+	a.healthy.Store(true)
+	eventually(t, func() bool { return r.bal.Status().Backends[0].Healthy })
+
+	big := chat(context.Background(), t, r.url, userKey, false, strings.Repeat("w", 600_000))
+	defer big.Body.Close()
+	var e struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	_ = json.NewDecoder(big.Body).Decode(&e)
+	if big.StatusCode != http.StatusRequestEntityTooLarge || e.Error.Code != "context_length_exceeded" {
+		t.Fatalf("too large: %d %q", big.StatusCode, e.Error.Code)
+	}
+}
+
+func TestPassthroughAndAffinity(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	req, _ := http.NewRequest(http.MethodGet, r.url+"/health", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || resp.Header.Get("X-LLM-Router-Reason") != "passthrough" {
+		t.Fatalf("passthrough: %d %s", resp.StatusCode, resp.Header.Get("X-LLM-Router-Reason"))
+	}
+	c := chat(context.Background(), t, r.url, userKey, false, "remember me")
+	io.Copy(io.Discard, c.Body)
+	c.Body.Close()
+	if r.bal.Status().AffinityEntries != 1 {
+		t.Fatal("affinity not recorded")
+	}
+}

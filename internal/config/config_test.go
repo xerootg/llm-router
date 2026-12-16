@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package config
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestParseDefaultsAndKeys(t *testing.T) {
+	c, err := Parse([]byte(`
+poll_api_key_env: POLL
+clients:
+  - {name: vip, key_env: VIP_KEY, priority: true}
+  - {name: hashed, key_sha256: `+HashKey("h")+`}
+backends:
+  - name: a
+    url: http://backend-a.example:8080/
+  - name: b
+    url: http://backend-b.example:8080/prefix
+    api_key_env: B_KEY
+    health: {rise: 2}
+`), env(map[string]string{"POLL": "pk", "VIP_KEY": "v", "B_KEY": "bk"}), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := c.Backends[0], c.Backends[1]
+	if a.Health.Fall != 3 || a.Health.Rise != 12 || a.Health.Interval.D() != 10*time.Second || a.Health.Timeout.D() != 15*time.Second {
+		t.Fatalf("health defaults: %+v", a.Health)
+	}
+	if b.Health.Rise != 2 || a.APIKey != "pk" || b.APIKey != "bk" {
+		t.Fatalf("overrides: rise %d keys %q %q", b.Health.Rise, a.APIKey, b.APIKey)
+	}
+	if a.ParsedURL.Path != "" || b.ParsedURL.Path != "/prefix" {
+		t.Fatalf("paths %q %q", a.ParsedURL.Path, b.ParsedURL.Path)
+	}
+	keys, err := c.ClientKeys(env(map[string]string{"VIP_KEY": "v"}), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !keys[HashKey("v")].Priority || keys[HashKey("h")].Name != "hashed" {
+		t.Fatalf("keys: %+v", keys)
+	}
+	if !c.IsSlotPath("/v1/chat/completions") || c.IsSlotPath("/v1/models") {
+		t.Fatal("slot paths")
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	tests := map[string]string{
+		"no backends":              `listen: ":1"`,
+		"unknown field":            "backends: [{name: a, url: 'http://x.example', bogus: 1}]",
+		"bad url":                  "backends: [{name: a, url: 'ftp://x.example'}]",
+		"duplicate":                "backends: [{name: a, url: 'http://x.example'}, {name: a, url: 'http://y.example'}]",
+		"bad duration":             "backends: [{name: a, url: 'http://x.example', health: {interval: soon}}]",
+		"two key kinds":            "clients: [{name: c, key_env: A, key_sha256: B}]\nbackends: [{name: a, url: 'http://x.example'}]",
+		"empty key env":            "clients: [{name: c, key_env: MISSING}]\nbackends: [{name: a, url: 'http://x.example'}]",
+		"empty poll key env":       "poll_api_key_env: MISSING\nbackends: [{name: a, url: 'http://x.example'}]",
+		"negative poll interval":   "backends: [{name: a, url: 'http://x.example', capacity: {poll_interval: -1s}}]",
+		"negative health interval": "backends: [{name: a, url: 'http://x.example', health: {interval: -10s}}]",
+		"negative queue size":      "queue: {max_size: -1}\nbackends: [{name: a, url: 'http://x.example'}]",
+	}
+	for name, y := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(y), env(nil), os.ReadFile); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestQueueSize(t *testing.T) {
+	for y, want := range map[string]int{
+		"":                        256,
+		"queue: {max_size: 0}\n":  0,
+		"queue: {max_size: 12}\n": 12,
+	} {
+		c, err := Parse([]byte(y+"backends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Queue.Size(); got != want {
+			t.Errorf("%q: queue size %d, want %d", y, got, want)
+		}
+	}
+}
+
+func TestExampleConfigParses(t *testing.T) {
+	raw, err := os.ReadFile("../../examples/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse(raw, func(k string) string {
+		if strings.HasSuffix(k, "KEY") {
+			return "example"
+		}
+		return ""
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Backends) < 2 {
+		t.Fatal("example should show several backends")
+	}
+}

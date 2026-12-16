@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package config loads and validates the router's YAML configuration.
+package config
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Duration is a time.Duration that reads Go duration strings ("10s", "2h") from YAML.
+type Duration time.Duration
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return err
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	if v < 0 {
+		return fmt.Errorf("line %d: duration %q must not be negative", n.Line, s)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Config is the whole router configuration.
+type Config struct {
+	// Listen is the proxy address, e.g. ":8080".
+	Listen string `yaml:"listen"`
+	// AdminListen serves /metrics, /status, /healthz and /readyz, e.g. ":9090".
+	AdminListen string `yaml:"admin_listen"`
+	// PollAPIKeyEnv names an environment variable holding the bearer key used for
+	// /slots polling when a backend does not set its own api_key_env.
+	PollAPIKeyEnv string `yaml:"poll_api_key_env"`
+	// MaxBodyBytes caps a request body; larger bodies get 413.
+	MaxBodyBytes int64 `yaml:"max_body_bytes"`
+	// SlotPaths are the request paths that occupy a backend slot (generation,
+	// embeddings). Other paths are passed to the most preferred healthy backend
+	// without capacity accounting.
+	SlotPaths []string `yaml:"slot_paths"`
+	// ResponseHeaders adds X-LLM-Router-Backend and X-LLM-Router-Reason to responses.
+	ResponseHeaders *bool `yaml:"response_headers"`
+
+	Estimate Estimate  `yaml:"estimate"`
+	Queue    Queue     `yaml:"queue"`
+	Affinity Affinity  `yaml:"affinity"`
+	Timeouts Timeouts  `yaml:"timeouts"`
+	Shutdown Shutdown  `yaml:"shutdown"`
+	Clients  []Client  `yaml:"clients"`
+	Backends []Backend `yaml:"backends"`
+}
+
+// Estimate controls the cheap token estimate made from the request body.
+type Estimate struct {
+	// BytesPerToken converts body text bytes to tokens (3 is conservative for
+	// English and code; lower means larger estimates).
+	BytesPerToken float64 `yaml:"bytes_per_token"`
+	// ImageTokens is counted for each inline image (data: URL or base64 blob).
+	ImageTokens int `yaml:"image_tokens"`
+	// DefaultMaxTokens is assumed when the request sets no output limit.
+	DefaultMaxTokens int `yaml:"default_max_tokens"`
+	// RejectSlack: a request is refused as too large only if its prompt estimate
+	// exceeds the largest slot of every backend times this factor, because the
+	// estimate errs on the large side.
+	RejectSlack float64 `yaml:"reject_slack"`
+}
+
+// Queue configures waiting when no backend has room.
+type Queue struct {
+	// MaxSize is how many requests may wait. 0 turns the queue off: a request
+	// that finds no room gets a 503 at once. Unset means 256.
+	MaxSize *int     `yaml:"max_size"`
+	Timeout Duration `yaml:"timeout"`
+}
+
+// Size returns the queue capacity after defaults.
+func (q Queue) Size() int {
+	if q.MaxSize == nil {
+		return 0
+	}
+	return *q.MaxSize
+}
+
+// Affinity configures prompt-cache affinity.
+type Affinity struct {
+	Enabled *bool `yaml:"enabled"`
+	// Messages is how many chat messages after the leading system messages
+	// identify a conversation (the system prompt is always included).
+	Messages int `yaml:"messages"`
+	// PromptBytes is how many leading bytes of a raw prompt identify a conversation.
+	PromptBytes int      `yaml:"prompt_bytes"`
+	TTL         Duration `yaml:"ttl"`
+	MaxEntries  int      `yaml:"max_entries"`
+	// AllowDowngrade lets affinity keep a conversation on a less preferred backend
+	// that still has room, instead of moving it to a more preferred one (which
+	// would have to read the whole prompt again).
+	AllowDowngrade *bool `yaml:"allow_downgrade"`
+}
+
+// Timeouts for the proxy.
+type Timeouts struct {
+	// Connect is the TCP connect timeout to a backend.
+	Connect Duration `yaml:"connect"`
+	// Idle cancels an upstream request when no response bytes arrive for this long
+	// (including the wait for the response headers).
+	Idle Duration `yaml:"idle"`
+	// ReadHeader bounds how long a client may take to send its request headers.
+	ReadHeader Duration `yaml:"read_header"`
+	// ClientIdle closes idle keep-alive client connections.
+	ClientIdle Duration `yaml:"client_idle"`
+}
+
+// Shutdown controls SIGTERM handling.
+type Shutdown struct {
+	// Delay keeps serving (while /readyz fails) before the listener closes.
+	Delay Duration `yaml:"delay"`
+	// DrainTimeout is how long running requests may take to finish.
+	DrainTimeout Duration `yaml:"drain_timeout"`
+}
+
+// Client identifies a caller by its API key.
+type Client struct {
+	Name string `yaml:"name"`
+	// Exactly one of KeyEnv, KeyFile, KeySHA256 must be set.
+	KeyEnv    string `yaml:"key_env"`
+	KeyFile   string `yaml:"key_file"`
+	KeySHA256 string `yaml:"key_sha256"`
+	// Priority requests always go to the most preferred healthy backend that can
+	// hold them, regardless of its free slots (the backend keeps reserved slots
+	// for them), and are never spilled while that backend is healthy.
+	Priority bool `yaml:"priority"`
+}
+
+// Backend is one llama-server (or compatible) upstream. List order is preference order.
+type Backend struct {
+	Name string `yaml:"name"`
+	URL  string `yaml:"url"`
+	// ReserveSlots is how many free slots the backend keeps for priority clients
+	// (llama.cpp fork: LLAMA_SLOT_RESERVE). Non-priority requests are only sent
+	// while more than this many slots are free.
+	ReserveSlots int `yaml:"reserve_slots"`
+	// APIKeyEnv names an environment variable with the key used for /slots.
+	APIKeyEnv string   `yaml:"api_key_env"`
+	Health    Health   `yaml:"health"`
+	Capacity  Capacity `yaml:"capacity"`
+
+	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
+	APIKey string `yaml:"-"`
+	// ParsedURL is URL parsed.
+	ParsedURL *url.URL `yaml:"-"`
+}
+
+// Health configures active health checks with hysteresis.
+type Health struct {
+	Path     string   `yaml:"path"`
+	Interval Duration `yaml:"interval"`
+	Timeout  Duration `yaml:"timeout"`
+	// Fall consecutive failures mark a healthy backend down.
+	Fall int `yaml:"fall"`
+	// Rise consecutive successes mark a down backend up.
+	Rise int `yaml:"rise"`
+	// Initial is "up" (default; still needs Fall failures to go down) or "down".
+	Initial string `yaml:"initial"`
+}
+
+// Capacity configures how free slots are learned.
+type Capacity struct {
+	// SlotsPath is polled for per-slot state (llama-server /slots).
+	SlotsPath    string   `yaml:"slots_path"`
+	PollInterval Duration `yaml:"poll_interval"`
+	PollTimeout  Duration `yaml:"poll_timeout"`
+	// StaleAfter: a /slots answer older than this is ignored and the fallback is used.
+	StaleAfter Duration `yaml:"stale_after"`
+	// DisablePoll uses the fallback only.
+	DisablePoll bool `yaml:"disable_poll"`
+	// FallbackSlots and FallbackSlotCtx describe the backend when /slots is not
+	// available; the router then counts only its own in-flight requests.
+	FallbackSlots   int `yaml:"fallback_slots"`
+	FallbackSlotCtx int `yaml:"fallback_slot_ctx"`
+	// MaxInflight caps the router's own in-flight requests to this backend (0 = no cap).
+	MaxInflight int `yaml:"max_inflight"`
+	// ObserveTimeout: a request the router sent counts as an extra busy slot
+	// until /slots shows one more busy slot for it, or until this long has
+	// passed (llama-server tokenizes before a request takes a slot, which can
+	// take seconds for a large prompt).
+	ObserveTimeout Duration `yaml:"observe_timeout"`
+}
+
+// Load reads, defaults and validates a config file. Environment variables named
+// in the file are resolved here.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(raw, os.Getenv, os.ReadFile)
+}
+
+// Parse is Load without the file system and environment, for tests.
+func Parse(raw []byte, getenv func(string) string, readFile func(string) ([]byte, error)) (*Config, error) {
+	var c Config
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	c.applyDefaults()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	if err := c.resolve(getenv); err != nil {
+		return nil, err
+	}
+	if _, err := c.ClientKeys(getenv, readFile); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func (c *Config) applyDefaults() {
+	if c.Listen == "" {
+		c.Listen = ":8080"
+	}
+	if c.AdminListen == "" {
+		c.AdminListen = ":9090"
+	}
+	if c.MaxBodyBytes == 0 {
+		c.MaxBodyBytes = 64 << 20
+	}
+	if len(c.SlotPaths) == 0 {
+		c.SlotPaths = []string{
+			"/v1/chat/completions", "/chat/completions",
+			"/v1/completions", "/completions", "/completion",
+			"/v1/messages", "/v1/responses", "/infill",
+			"/v1/embeddings", "/embeddings", "/embedding",
+			"/v1/rerank", "/rerank", "/reranking",
+		}
+	}
+	if c.ResponseHeaders == nil {
+		c.ResponseHeaders = boolPtr(true)
+	}
+	if c.Estimate.BytesPerToken == 0 {
+		c.Estimate.BytesPerToken = 3
+	}
+	if c.Estimate.ImageTokens == 0 {
+		c.Estimate.ImageTokens = 2048
+	}
+	if c.Estimate.DefaultMaxTokens == 0 {
+		c.Estimate.DefaultMaxTokens = 8192
+	}
+	if c.Estimate.RejectSlack == 0 {
+		c.Estimate.RejectSlack = 1.25
+	}
+	if c.Queue.MaxSize == nil {
+		n := 256
+		c.Queue.MaxSize = &n
+	}
+	if c.Queue.Timeout == 0 {
+		c.Queue.Timeout = Duration(time.Hour)
+	}
+	if c.Affinity.Enabled == nil {
+		c.Affinity.Enabled = boolPtr(true)
+	}
+	if c.Affinity.Messages == 0 {
+		c.Affinity.Messages = 1
+	}
+	if c.Affinity.PromptBytes == 0 {
+		c.Affinity.PromptBytes = 4096
+	}
+	if c.Affinity.TTL == 0 {
+		c.Affinity.TTL = Duration(2 * time.Hour)
+	}
+	if c.Affinity.MaxEntries == 0 {
+		c.Affinity.MaxEntries = 10000
+	}
+	if c.Affinity.AllowDowngrade == nil {
+		c.Affinity.AllowDowngrade = boolPtr(true)
+	}
+	if c.Timeouts.Connect == 0 {
+		c.Timeouts.Connect = Duration(5 * time.Second)
+	}
+	if c.Timeouts.Idle == 0 {
+		c.Timeouts.Idle = Duration(2 * time.Hour)
+	}
+	if c.Timeouts.ReadHeader == 0 {
+		c.Timeouts.ReadHeader = Duration(60 * time.Second)
+	}
+	if c.Timeouts.ClientIdle == 0 {
+		c.Timeouts.ClientIdle = Duration(60 * time.Second)
+	}
+	if c.Shutdown.DrainTimeout == 0 {
+		c.Shutdown.DrainTimeout = Duration(2 * time.Hour)
+	}
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		h := &b.Health
+		if h.Path == "" {
+			h.Path = "/health"
+		}
+		if h.Interval == 0 {
+			h.Interval = Duration(10 * time.Second)
+		}
+		if h.Timeout == 0 {
+			h.Timeout = Duration(15 * time.Second)
+		}
+		if h.Fall == 0 {
+			h.Fall = 3
+		}
+		if h.Rise == 0 {
+			h.Rise = 12
+		}
+		if h.Initial == "" {
+			h.Initial = "up"
+		}
+		p := &b.Capacity
+		if p.SlotsPath == "" {
+			p.SlotsPath = "/slots"
+		}
+		if p.PollInterval == 0 {
+			p.PollInterval = Duration(time.Second)
+		}
+		if p.PollTimeout == 0 {
+			p.PollTimeout = Duration(5 * time.Second)
+		}
+		if p.StaleAfter == 0 {
+			p.StaleAfter = Duration(10 * time.Second)
+		}
+		if p.FallbackSlots == 0 {
+			p.FallbackSlots = 1
+		}
+		if p.ObserveTimeout == 0 {
+			p.ObserveTimeout = Duration(30 * time.Second)
+		}
+	}
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	if len(c.Backends) == 0 {
+		errs = append(errs, errors.New("at least one backend is required"))
+	}
+	seen := map[string]bool{}
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		if b.Name == "" {
+			errs = append(errs, fmt.Errorf("backends[%d]: name is required", i))
+		}
+		if seen[b.Name] {
+			errs = append(errs, fmt.Errorf("backends[%d]: duplicate name %q", i, b.Name))
+		}
+		seen[b.Name] = true
+		u, err := url.Parse(b.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("backend %q: url must be http(s)://host[:port][/prefix], got %q", b.Name, b.URL))
+		} else {
+			u.Path = strings.TrimRight(u.Path, "/")
+			b.ParsedURL = u
+		}
+		if b.ReserveSlots < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: reserve_slots must be >= 0", b.Name))
+		}
+		if b.Health.Initial != "up" && b.Health.Initial != "down" {
+			errs = append(errs, fmt.Errorf("backend %q: health.initial must be up or down", b.Name))
+		}
+		if b.Health.Fall < 1 || b.Health.Rise < 1 {
+			errs = append(errs, fmt.Errorf("backend %q: health.fall and health.rise must be >= 1", b.Name))
+		}
+		if b.Capacity.FallbackSlots < 1 {
+			errs = append(errs, fmt.Errorf("backend %q: capacity.fallback_slots must be >= 1", b.Name))
+		}
+		if b.Capacity.FallbackSlotCtx < 0 || b.Capacity.MaxInflight < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: capacity values must be >= 0", b.Name))
+		}
+	}
+	for i, cl := range c.Clients {
+		n := 0
+		for _, s := range []string{cl.KeyEnv, cl.KeyFile, cl.KeySHA256} {
+			if s != "" {
+				n++
+			}
+		}
+		if n != 1 {
+			errs = append(errs, fmt.Errorf("clients[%d] %q: set exactly one of key_env, key_file, key_sha256", i, cl.Name))
+		}
+	}
+	if c.Estimate.BytesPerToken <= 0 || c.Estimate.RejectSlack < 1 {
+		errs = append(errs, errors.New("estimate.bytes_per_token must be > 0 and estimate.reject_slack >= 1"))
+	}
+	if c.Queue.Size() < 0 {
+		errs = append(errs, errors.New("queue.max_size must be >= 0"))
+	}
+	return errors.Join(errs...)
+}
+
+func (c *Config) resolve(getenv func(string) string) error {
+	global := ""
+	if c.PollAPIKeyEnv != "" {
+		global = getenv(c.PollAPIKeyEnv)
+		if global == "" {
+			// Without the key every /slots poll gets a 401 and the router silently
+			// falls back to counting only its own requests.
+			return fmt.Errorf("poll_api_key_env: environment variable %s is empty", c.PollAPIKeyEnv)
+		}
+	}
+	for i := range c.Backends {
+		b := &c.Backends[i]
+		b.APIKey = global
+		if b.APIKeyEnv != "" {
+			b.APIKey = getenv(b.APIKeyEnv)
+			if b.APIKey == "" {
+				return fmt.Errorf("backend %q: environment variable %s is empty", b.Name, b.APIKeyEnv)
+			}
+		}
+	}
+	return nil
+}
+
+// ClientKeys maps the hex SHA-256 of each client key to its client entry.
+func (c *Config) ClientKeys(getenv func(string) string, readFile func(string) ([]byte, error)) (map[string]Client, error) {
+	out := make(map[string]Client, len(c.Clients))
+	for _, cl := range c.Clients {
+		var sum string
+		switch {
+		case cl.KeySHA256 != "":
+			sum = strings.ToLower(strings.TrimSpace(cl.KeySHA256))
+			if b, err := hex.DecodeString(sum); err != nil || len(b) != sha256.Size {
+				return nil, fmt.Errorf("client %q: key_sha256 is not a hex SHA-256", cl.Name)
+			}
+		case cl.KeyEnv != "":
+			k := getenv(cl.KeyEnv)
+			if k == "" {
+				return nil, fmt.Errorf("client %q: environment variable %s is empty", cl.Name, cl.KeyEnv)
+			}
+			sum = HashKey(k)
+		default:
+			raw, err := readFile(cl.KeyFile)
+			if err != nil {
+				return nil, fmt.Errorf("client %q: %w", cl.Name, err)
+			}
+			k := strings.TrimSpace(string(raw))
+			if k == "" {
+				return nil, fmt.Errorf("client %q: key file is empty", cl.Name)
+			}
+			sum = HashKey(k)
+		}
+		if _, dup := out[sum]; dup {
+			return nil, fmt.Errorf("client %q: same key as another client", cl.Name)
+		}
+		out[sum] = cl
+	}
+	return out, nil
+}
+
+// HashKey returns the hex SHA-256 of an API key.
+func HashKey(k string) string {
+	s := sha256.Sum256([]byte(k))
+	return hex.EncodeToString(s[:])
+}
+
+// IsSlotPath reports whether a request path occupies a backend slot.
+func (c *Config) IsSlotPath(p string) bool {
+	for _, s := range c.SlotPaths {
+		if p == s {
+			return true
+		}
+	}
+	return false
+}

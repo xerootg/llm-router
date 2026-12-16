@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package balancer
+
+// Action is what to do with a request.
+type Action int
+
+// Actions.
+const (
+	Route Action = iota
+	Queue
+	Reject
+)
+
+func (a Action) String() string {
+	switch a {
+	case Route:
+		return "route"
+	case Queue:
+		return "queue"
+	default:
+		return "reject"
+	}
+}
+
+// Routing reasons, used in logs, response headers and metrics.
+const (
+	ReasonPriority    = "priority"      // priority client, most preferred healthy backend
+	ReasonAffinity    = "affinity"      // same conversation prefix as an earlier request
+	ReasonPreferred   = "preferred"     // the first configured backend had room
+	ReasonSpill       = "spill"         // a more preferred healthy backend was full
+	ReasonFailover    = "failover"      // every more preferred backend is down
+	ReasonPassthrough = "passthrough"   // a request that does not take a slot
+	ReasonAllBusy     = "all_busy"      // queue: no healthy backend has room
+	ReasonNoHealthy   = "no_healthy"    // queue: no backend is healthy
+	ReasonTooLarge    = "too_large"     // reject: larger than any backend's slots
+	ReasonUnreachable = "unreachable"   // reject: every candidate refused the connection
+	ReasonPriorityFit = "priority_wait" // queue: priority request, no healthy backend can hold it
+)
+
+// View is one backend as the decision sees it.
+type View struct {
+	Name    string
+	Healthy bool
+	// Free lists the context size of every slot this router may use now. A size
+	// of 0 means unknown and fits any request.
+	Free []int
+	// Reserve is how many free slots must stay free for priority clients.
+	Reserve int
+	// MaxCtx is the largest slot context of the backend (0 = unknown).
+	MaxCtx int
+	// AtCap is true when the router's own max_inflight for the backend is reached.
+	AtCap bool
+}
+
+// Request is what the decision needs to know about one request.
+type Request struct {
+	// PromptTokens is the estimated prompt size.
+	PromptTokens int
+	// NeedTokens is prompt plus output: the slot context the request wants.
+	NeedTokens int
+	Priority   bool
+	// Affinity is the backend that last served this conversation ("" if none).
+	Affinity string
+	// Exclude lists backends that already refused this request's connection.
+	Exclude map[string]bool
+}
+
+// Decision is the routing outcome.
+type Decision struct {
+	Action Action
+	// Index is the chosen backend's position in the view list (Route only).
+	Index   int
+	Backend string
+	Reason  string
+}
+
+// Policy holds the tunables of Decide.
+type Policy struct {
+	// RejectSlack multiplies the largest slot before a request is refused as too large.
+	RejectSlack float64
+	// AllowDowngrade lets affinity pick a less preferred backend.
+	AllowDowngrade bool
+}
+
+// Decide picks a backend for r. Views are in preference order. It is a pure
+// function: all state comes in through views.
+func Decide(views []View, r Request, p Policy) Decision {
+	// The largest slot anywhere decides whether the request can ever run.
+	maxAll, known := 0, true
+	for _, v := range views {
+		if v.MaxCtx == 0 {
+			known = false
+			break
+		}
+		maxAll = max(maxAll, v.MaxCtx)
+	}
+	slack := max(p.RejectSlack, 1)
+	if known && float64(r.PromptTokens) > float64(maxAll)*slack {
+		return Decision{Action: Reject, Index: -1, Reason: ReasonTooLarge}
+	}
+	need := max(r.NeedTokens, r.PromptTokens)
+	if known && need > maxAll {
+		// The backend stops at its context; a slot as large as possible is the best fit.
+		need = maxAll
+	}
+
+	usable := func(v View) bool { return v.Healthy && !r.Exclude[v.Name] }
+	anyUsable, anyExcluded := false, false
+	for _, v := range views {
+		if usable(v) {
+			anyUsable = true
+		}
+		if v.Healthy && r.Exclude[v.Name] {
+			anyExcluded = true
+		}
+	}
+	if !anyUsable {
+		if anyExcluded {
+			return Decision{Action: Reject, Index: -1, Reason: ReasonUnreachable}
+		}
+		return Decision{Action: Queue, Index: -1, Reason: ReasonNoHealthy}
+	}
+
+	route := func(i int, reason string) Decision {
+		return Decision{Action: Route, Index: i, Backend: views[i].Name, Reason: reason}
+	}
+
+	if r.Priority {
+		// Never spilled: the first usable backend that can hold the prompt at all,
+		// whatever its free slots (the backend keeps a reserve for priority clients).
+		// The prompt is clamped like need above: an estimate within the reject
+		// slack of the largest slot must route, since waiting cannot make it fit.
+		prompt := r.PromptTokens
+		if known {
+			prompt = min(prompt, maxAll)
+		}
+		for i, v := range views {
+			if usable(v) && (v.MaxCtx == 0 || prompt <= v.MaxCtx) {
+				return route(i, ReasonPriority)
+			}
+		}
+		return Decision{Action: Queue, Index: -1, Reason: ReasonPriorityFit}
+	}
+
+	first := -1
+	for i, v := range views {
+		if usable(v) && fits(v, need) {
+			first = i
+			break
+		}
+	}
+	if r.Affinity != "" {
+		for i, v := range views {
+			if v.Name != r.Affinity || !usable(v) || !fits(v, need) {
+				continue
+			}
+			if p.AllowDowngrade || i <= first {
+				return route(i, ReasonAffinity)
+			}
+		}
+	}
+	if first < 0 {
+		return Decision{Action: Queue, Index: -1, Reason: ReasonAllBusy}
+	}
+	if first == 0 {
+		return route(0, ReasonPreferred)
+	}
+	for _, v := range views[:first] {
+		if usable(v) {
+			return route(first, ReasonSpill)
+		}
+	}
+	return route(first, ReasonFailover)
+}
+
+// fits reports whether a non-priority request needing need tokens can start on v now.
+func fits(v View, need int) bool {
+	if v.AtCap || len(v.Free) <= v.Reserve {
+		return false
+	}
+	for _, c := range v.Free {
+		if c == 0 || c >= need {
+			return true
+		}
+	}
+	return false
+}
