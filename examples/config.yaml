@@ -1,0 +1,90 @@
+# llm-router example configuration. Every value shown is the default unless
+# marked "example". Durations are Go durations ("500ms", "10s", "2h").
+
+listen: ":8080"        # the proxy
+admin_listen: ":9090"  # /metrics, /status, /healthz, /readyz (keep it internal)
+
+# Bearer key used to poll each backend's /slots (llama-server checks the API key
+# on /slots). A backend can override it with its own api_key_env.
+poll_api_key_env: LLM_ROUTER_POLL_KEY   # example
+
+max_body_bytes: 67108864   # 64 MiB
+response_headers: true     # X-LLM-Router-Backend / X-LLM-Router-Reason on responses
+
+estimate:
+  bytes_per_token: 3        # cheap prompt estimate: body bytes / 3
+  image_tokens: 2048        # per inline image (data: URL / base64)
+  default_max_tokens: 8192  # output assumed when the request sets no limit
+  reject_slack: 1.25        # refuse (413) only above 1.25 x the largest slot
+
+queue:
+  max_size: 256
+  timeout: 1h               # wait for a free slot instead of failing
+
+affinity:
+  enabled: true
+  messages: 1               # system prompt + first N other messages identify a conversation
+  prompt_bytes: 4096        # for raw /completion prompts
+  ttl: 2h
+  max_entries: 10000
+  allow_downgrade: true     # keep a conversation on a less preferred backend that holds its cache
+
+timeouts:
+  connect: 5s
+  idle: 2h                  # no bytes from the backend for this long cancels the request
+  read_header: 60s
+  client_idle: 60s
+
+shutdown:
+  delay: 0s                 # serve with /readyz failing for this long before closing the listener
+  drain_timeout: 2h         # running streams may finish within this
+
+# Clients known by API key. Priority clients always go to the most preferred
+# healthy backend that can hold their prompt, whatever its load: pair this with
+# a backend-side slot reserve (llama.cpp fork: LLAMA_SLOT_RESERVE) so a slot is
+# free for them. Unknown keys are forwarded as normal clients; the backend
+# still checks the key.
+clients:
+  - name: assistant          # example
+    key_env: ASSISTANT_API_KEY
+    priority: true
+  # - name: batch
+  #   key_file: /run/secrets/batch-key
+  # - name: ci
+  #   key_sha256: "<hex sha256 of the key>"
+
+# Backends in preference order: the first one that has room gets the request.
+backends:
+  - name: large              # example: the higher-quality model, preferred
+    url: http://backend-a.example:8080
+    reserve_slots: 1         # slots kept free for priority clients
+    health:
+      path: /health
+      interval: 10s
+      timeout: 15s           # llama-server's /health can be slow while it decodes
+      fall: 3                # 3 failed checks in a row mark it down
+      rise: 12               # 12 good checks in a row (about 2 min) bring it back
+      initial: up
+    capacity:
+      slots_path: /slots     # per-slot n_ctx and is_processing
+      poll_interval: 1s
+      poll_timeout: 5s
+      stale_after: 10s       # older /slots answers are ignored -> fallback below
+      observe_grace: 500ms
+      fallback_slots: 5      # used while /slots is unavailable
+      fallback_slot_ctx: 1048576
+      max_inflight: 0        # optional hard cap on this router's requests (0 = none)
+
+  - name: small              # example: overflow and fallback
+    url: http://backend-b.example:8080
+    reserve_slots: 1
+    health:
+      rise: 2
+    capacity:
+      fallback_slots: 5
+      fallback_slot_ctx: 200000
+
+  # Adding a box is one more entry:
+  # - name: next
+  #   url: http://backend-c.example:8080
+  #   capacity: {fallback_slots: 4, fallback_slot_ctx: 262144}

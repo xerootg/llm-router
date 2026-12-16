@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package balancer tracks backend health and capacity and decides where each
+// request goes, queueing requests that do not fit anywhere yet.
+package balancer
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/xerootg/llm-router/internal/config"
+	"github.com/xerootg/llm-router/internal/metrics"
+)
+
+// Errors returned by Acquire.
+var (
+	ErrTooLarge     = errors.New("request is larger than the context of every backend")
+	ErrUnreachable  = errors.New("no backend accepted the connection")
+	ErrQueueFull    = errors.New("queue is full")
+	ErrQueueTimeout = errors.New("timed out waiting for a free backend slot")
+)
+
+// Ask describes a request to Acquire.
+type Ask struct {
+	PromptTokens    int
+	NeedTokens      int
+	Priority        bool
+	ConversationKey string
+	// Passthrough requests take no slot: they go to the most preferred healthy backend.
+	Passthrough bool
+	Exclude     map[string]bool
+}
+
+// Lease is a granted backend for one request. Release it when the response ends.
+type Lease struct {
+	Backend string
+	URL     *url.URL
+	Reason  string
+	// Queued is how long the request waited for this lease.
+	Queued time.Duration
+
+	id       uint64
+	b        *Balancer
+	be       *backend
+	start    time.Time
+	need     int
+	convKey  string
+	once     sync.Once
+	tracked  bool
+	priority bool
+}
+
+// Release returns the slot. served reports a successful response, which
+// records conversation affinity.
+func (l *Lease) Release(served bool) {
+	l.once.Do(func() { l.b.release(l, served) })
+}
+
+type grant struct {
+	lease *Lease
+	dec   Decision
+}
+
+type waiter struct {
+	seq  uint64
+	ask  Ask
+	enq  time.Time
+	done chan grant
+}
+
+// Balancer owns all backend state.
+type Balancer struct {
+	cfg    *config.Config
+	log    *slog.Logger
+	client *http.Client
+	now    func() time.Time
+	policy Policy
+
+	mu       sync.Mutex
+	backends []*backend
+	waiters  []*waiter
+	seq      uint64
+	aff      *affinityCache
+
+	mRouted      *metrics.Vec
+	mRejected    *metrics.Vec
+	mQueueWait   *metrics.Vec
+	mQueued      *metrics.Vec
+	mTransitions *metrics.Vec
+	mPollErrors  *metrics.Vec
+	mCheckErrors *metrics.Vec
+}
+
+// New builds a balancer. Call Run to start health checks and polling.
+func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer {
+	b := &Balancer{
+		cfg: cfg,
+		log: log,
+		client: &http.Client{Transport: &http.Transport{
+			Proxy:               nil,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+		}},
+		now: time.Now,
+		policy: Policy{
+			RejectSlack:    cfg.Estimate.RejectSlack,
+			AllowDowngrade: *cfg.Affinity.AllowDowngrade,
+		},
+		aff: newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
+	}
+	if !*cfg.Affinity.Enabled {
+		b.aff = newAffinityCache(0, 0)
+	}
+	for i, bc := range cfg.Backends {
+		b.backends = append(b.backends, newBackend(bc, i))
+	}
+	b.registerMetrics(reg)
+	return b
+}
+
+func (b *Balancer) registerMetrics(reg *metrics.Registry) {
+	b.mRouted = reg.Counter("llm_router_routed_total", "Requests sent to a backend, by routing reason.", "backend", "reason")
+	b.mRejected = reg.Counter("llm_router_rejected_total", "Requests refused by the router, by reason.", "reason")
+	b.mQueued = reg.Counter("llm_router_queued_total", "Requests that had to wait in the queue, by queue reason.", "reason")
+	b.mQueueWait = reg.Counter("llm_router_queue_wait_seconds_total", "Total time requests spent in the queue.")
+	b.mTransitions = reg.Counter("llm_router_health_transitions_total", "Backend health state changes.", "backend", "state")
+	b.mPollErrors = reg.Counter("llm_router_slots_poll_errors_total", "Failed /slots polls.", "backend")
+	b.mCheckErrors = reg.Counter("llm_router_health_check_failures_total", "Failed health checks.", "backend")
+
+	each := func(fn func(be *backend, now time.Time, emit func(float64, ...string))) func(func(float64, ...string)) {
+		return func(emit func(float64, ...string)) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			now := b.now()
+			for _, be := range b.backends {
+				fn(be, now, emit)
+			}
+		}
+	}
+	reg.GaugeFunc("llm_router_backend_up", "1 if the backend is healthy (after hysteresis).", []string{"backend"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			emit(boolFloat(be.hyst.Healthy), be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_free_slots", "Slots the router may use now (before the priority reserve).", []string{"backend"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			emit(float64(len(be.view(now).Free)), be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_slots", "Total slots reported by the backend (fallback_slots when /slots is not used).", []string{"backend"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			n := be.cfg.Capacity.FallbackSlots
+			if be.slotsFresh(now) {
+				n = len(be.snap.slots)
+			}
+			emit(float64(n), be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_inflight", "Requests this router has in flight to the backend.", []string{"backend"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			emit(float64(len(be.leases)), be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_capacity_mode", "1 for the capacity source in use: slots (polled) or fallback (in-flight count).", []string{"backend", "mode"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			m := be.mode(now)
+			emit(boolFloat(m == "slots"), be.cfg.Name, "slots")
+			emit(boolFloat(m == "fallback"), be.cfg.Name, "fallback")
+		}))
+	reg.GaugeFunc("llm_router_queue_depth", "Requests waiting for a slot.", []string{"class"},
+		func(emit func(float64, ...string)) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			p := 0
+			for _, w := range b.waiters {
+				if w.ask.Priority {
+					p++
+				}
+			}
+			emit(float64(p), "priority")
+			emit(float64(len(b.waiters)-p), "normal")
+		})
+	reg.GaugeFunc("llm_router_affinity_entries", "Conversations remembered for prompt-cache affinity.", nil,
+		func(emit func(float64, ...string)) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			emit(float64(b.aff.len()))
+		})
+}
+
+func boolFloat(v bool) float64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// Run starts health checks and /slots polling until ctx ends.
+func (b *Balancer) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, be := range b.backends {
+		wg.Add(2)
+		go func() { defer wg.Done(); b.healthLoop(ctx, be) }()
+		go func() { defer wg.Done(); b.pollLoop(ctx, be) }()
+	}
+	// Staleness changes the capacity picture without an event; re-run the queue now and then.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				b.mu.Lock()
+				b.dispatchLocked()
+				b.mu.Unlock()
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
+	for {
+		err := be.checkHealth(ctx, b.client)
+		if ctx.Err() != nil {
+			return
+		}
+		b.mu.Lock()
+		be.lastCheck = b.now()
+		if err != nil {
+			be.lastCheckErr = err.Error()
+			b.mCheckErrors.Inc(be.cfg.Name)
+		} else {
+			be.lastCheckErr = ""
+		}
+		if be.hyst.Observe(err == nil) {
+			state := "down"
+			if be.hyst.Healthy {
+				state = "up"
+			}
+			b.mTransitions.Inc(be.cfg.Name, state)
+			b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
+			b.dispatchLocked()
+		}
+		b.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(be.cfg.Health.Interval.D()):
+		case <-be.healthPoke:
+		}
+	}
+}
+
+func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
+	if be.cfg.Capacity.DisablePoll {
+		return
+	}
+	const minGap = 100 * time.Millisecond
+	interval := be.cfg.Capacity.PollInterval.D()
+	failures := 0
+	for {
+		sent := b.now()
+		slots, err := be.pollSlots(ctx, b.client)
+		if ctx.Err() != nil {
+			return
+		}
+		b.mu.Lock()
+		if err != nil {
+			if be.pollErr == "" {
+				b.log.Warn("slots poll failing, using in-flight fallback when stale", "backend", be.cfg.Name, "error", err)
+			}
+			be.pollErr = err.Error()
+			b.mPollErrors.Inc(be.cfg.Name)
+			failures++
+		} else {
+			if be.pollErr != "" {
+				b.log.Info("slots poll recovered", "backend", be.cfg.Name)
+			}
+			be.pollErr = ""
+			failures = 0
+			be.snap = &snapshot{sentAt: sent, gotAt: b.now(), slots: slots}
+			b.dispatchLocked()
+		}
+		b.mu.Unlock()
+
+		wait := interval
+		if failures > 0 {
+			// Back off while /slots is unavailable (e.g. disabled on the backend).
+			wait = min(interval<<min(failures, 5), 30*time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		case <-be.poke:
+			if failures == 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(minGap):
+				}
+			} else {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(wait):
+				}
+			}
+		}
+	}
+}
+
+func (b *Balancer) views(now time.Time) []View {
+	vs := make([]View, len(b.backends))
+	for i, be := range b.backends {
+		vs[i] = be.view(now)
+	}
+	return vs
+}
+
+func (b *Balancer) request(a Ask, now time.Time) Request {
+	return Request{
+		PromptTokens: a.PromptTokens,
+		NeedTokens:   a.NeedTokens,
+		Priority:     a.Priority,
+		Affinity:     b.aff.get(a.ConversationKey, now),
+		Exclude:      a.Exclude,
+	}
+}
+
+func (b *Balancer) passthroughLocked(a Ask) Decision {
+	for i, be := range b.backends {
+		if be.hyst.Healthy && !a.Exclude[be.cfg.Name] {
+			return Decision{Action: Route, Index: i, Backend: be.cfg.Name, Reason: ReasonPassthrough}
+		}
+	}
+	for _, be := range b.backends {
+		if be.hyst.Healthy {
+			return Decision{Action: Reject, Index: -1, Reason: ReasonUnreachable}
+		}
+	}
+	return Decision{Action: Queue, Index: -1, Reason: ReasonNoHealthy}
+}
+
+func (b *Balancer) decideLocked(a Ask, now time.Time) Decision {
+	if a.Passthrough {
+		return b.passthroughLocked(a)
+	}
+	return Decide(b.views(now), b.request(a, now), b.policy)
+}
+
+func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
+	be := b.backends[d.Index]
+	b.seq++
+	l := &Lease{
+		Backend:  be.cfg.Name,
+		URL:      be.cfg.ParsedURL,
+		Reason:   d.Reason,
+		id:       b.seq,
+		b:        b,
+		be:       be,
+		start:    now,
+		need:     max(a.NeedTokens, a.PromptTokens),
+		convKey:  a.ConversationKey,
+		tracked:  !a.Passthrough,
+		priority: a.Priority,
+	}
+	if l.tracked {
+		be.leases[l.id] = l
+	}
+	b.mRouted.Inc(be.cfg.Name, d.Reason)
+	return l
+}
+
+// Acquire returns a lease on a backend for the request, waiting in the queue
+// if no backend has room. It returns ErrTooLarge, ErrUnreachable,
+// ErrQueueFull, ErrQueueTimeout or the context's error.
+func (b *Balancer) Acquire(ctx context.Context, a Ask) (*Lease, Decision, error) {
+	b.mu.Lock()
+	now := b.now()
+	b.dispatchLocked()
+	d := b.decideLocked(a, now)
+	switch d.Action {
+	case Route:
+		l := b.grantLocked(d, a, now)
+		b.mu.Unlock()
+		return l, d, nil
+	case Reject:
+		b.mu.Unlock()
+		b.mRejected.Inc(d.Reason)
+		if d.Reason == ReasonTooLarge {
+			return nil, d, ErrTooLarge
+		}
+		return nil, d, ErrUnreachable
+	}
+	if len(b.waiters) >= b.cfg.Queue.MaxSize {
+		b.mu.Unlock()
+		b.mRejected.Inc("queue_full")
+		return nil, d, ErrQueueFull
+	}
+	b.seq++
+	w := &waiter{seq: b.seq, ask: a, enq: now, done: make(chan grant, 1)}
+	b.insertLocked(w)
+	b.mu.Unlock()
+	b.mQueued.Inc(d.Reason)
+
+	timer := time.NewTimer(b.cfg.Queue.Timeout.D())
+	defer timer.Stop()
+	var err error
+	select {
+	case g := <-w.done:
+		g.lease.Queued = b.now().Sub(w.enq)
+		b.mQueueWait.Add(g.lease.Queued.Seconds())
+		return g.lease, g.dec, nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-timer.C:
+		err = ErrQueueTimeout
+	}
+	b.mu.Lock()
+	removed := b.removeLocked(w)
+	b.mu.Unlock()
+	b.mQueueWait.Add(b.now().Sub(w.enq).Seconds())
+	if !removed {
+		// Granted while we gave up: hand the slot back.
+		g := <-w.done
+		g.lease.Release(false)
+	}
+	if err == ErrQueueTimeout {
+		b.mRejected.Inc("queue_timeout")
+	}
+	return nil, d, err
+}
+
+// insertLocked keeps priority waiters ahead of the rest, FIFO within each class.
+func (b *Balancer) insertLocked(w *waiter) {
+	pos := len(b.waiters)
+	if w.ask.Priority {
+		pos = 0
+		for pos < len(b.waiters) && b.waiters[pos].ask.Priority {
+			pos++
+		}
+	}
+	b.waiters = append(b.waiters, nil)
+	copy(b.waiters[pos+1:], b.waiters[pos:])
+	b.waiters[pos] = w
+}
+
+func (b *Balancer) removeLocked(w *waiter) bool {
+	for i, x := range b.waiters {
+		if x == w {
+			b.waiters = append(b.waiters[:i], b.waiters[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchLocked grants waiting requests in queue order. A request that does
+// not fit yet does not block smaller ones behind it.
+func (b *Balancer) dispatchLocked() {
+	if len(b.waiters) == 0 {
+		return
+	}
+	now := b.now()
+	kept := b.waiters[:0]
+	for _, w := range b.waiters {
+		d := b.decideLocked(w.ask, now)
+		if d.Action == Route {
+			w.done <- grant{lease: b.grantLocked(d, w.ask, now), dec: d}
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(b.waiters); i++ {
+		b.waiters[i] = nil
+	}
+	b.waiters = kept
+}
+
+func (b *Balancer) release(l *Lease, served bool) {
+	b.mu.Lock()
+	if l.tracked {
+		delete(l.be.leases, l.id)
+	}
+	if served && l.convKey != "" {
+		b.aff.put(l.convKey, l.Backend, b.now())
+	}
+	b.dispatchLocked()
+	b.mu.Unlock()
+	if l.tracked {
+		select {
+		case l.be.poke <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ConnectFailed tells the balancer a backend refused a connection, so its next
+// health check runs at once instead of at the next interval.
+func (b *Balancer) ConnectFailed(name string) {
+	for _, be := range b.backends {
+		if be.cfg.Name == name {
+			select {
+			case be.healthPoke <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// BackendStatus is one backend in the /status page.
+type BackendStatus struct {
+	Name           string     `json:"name"`
+	Healthy        bool       `json:"healthy"`
+	OKRun          int        `json:"consecutive_ok"`
+	FailRun        int        `json:"consecutive_fail"`
+	LastCheck      time.Time  `json:"last_check"`
+	LastCheckError string     `json:"last_check_error,omitempty"`
+	CapacityMode   string     `json:"capacity_mode"`
+	PollError      string     `json:"poll_error,omitempty"`
+	SlotsAgeMS     int64      `json:"slots_age_ms,omitempty"`
+	Slots          []slotInfo `json:"slots,omitempty"`
+	FreeForRouter  []int      `json:"free_slot_ctx"`
+	Reserve        int        `json:"reserve_slots"`
+	RouterInflight int        `json:"router_inflight"`
+}
+
+// Status is the /status page.
+type Status struct {
+	Backends        []BackendStatus `json:"backends"`
+	QueuePriority   int             `json:"queue_priority"`
+	QueueNormal     int             `json:"queue_normal"`
+	AffinityEntries int             `json:"affinity_entries"`
+}
+
+// Status returns a snapshot of the router state.
+func (b *Balancer) Status() Status {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	var s Status
+	for _, be := range b.backends {
+		v := be.view(now)
+		bs := BackendStatus{
+			Name:           be.cfg.Name,
+			Healthy:        be.hyst.Healthy,
+			OKRun:          be.hyst.OKRun,
+			FailRun:        be.hyst.FailRun,
+			LastCheck:      be.lastCheck,
+			LastCheckError: be.lastCheckErr,
+			CapacityMode:   be.mode(now),
+			PollError:      be.pollErr,
+			FreeForRouter:  v.Free,
+			Reserve:        be.cfg.ReserveSlots,
+			RouterInflight: len(be.leases),
+		}
+		if be.snap != nil {
+			bs.SlotsAgeMS = now.Sub(be.snap.gotAt).Milliseconds()
+			bs.Slots = append([]slotInfo(nil), be.snap.slots...)
+		}
+		if bs.FreeForRouter == nil {
+			bs.FreeForRouter = []int{}
+		}
+		s.Backends = append(s.Backends, bs)
+	}
+	for _, w := range b.waiters {
+		if w.ask.Priority {
+			s.QueuePriority++
+		} else {
+			s.QueueNormal++
+		}
+	}
+	s.AffinityEntries = b.aff.len()
+	return s
+}
