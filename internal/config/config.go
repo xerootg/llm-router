@@ -30,6 +30,9 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	if err != nil {
 		return fmt.Errorf("line %d: %w", n.Line, err)
 	}
+	if v < 0 {
+		return fmt.Errorf("line %d: duration %q must not be negative", n.Line, s)
+	}
 	*d = Duration(v)
 	return nil
 }
@@ -81,8 +84,18 @@ type Estimate struct {
 
 // Queue configures waiting when no backend has room.
 type Queue struct {
-	MaxSize int      `yaml:"max_size"`
+	// MaxSize is how many requests may wait. 0 turns the queue off: a request
+	// that finds no room gets a 503 at once. Unset means 256.
+	MaxSize *int     `yaml:"max_size"`
 	Timeout Duration `yaml:"timeout"`
+}
+
+// Size returns the queue capacity after defaults.
+func (q Queue) Size() int {
+	if q.MaxSize == nil {
+		return 0
+	}
+	return *q.MaxSize
 }
 
 // Affinity configures prompt-cache affinity.
@@ -183,9 +196,11 @@ type Capacity struct {
 	FallbackSlotCtx int `yaml:"fallback_slot_ctx"`
 	// MaxInflight caps the router's own in-flight requests to this backend (0 = no cap).
 	MaxInflight int `yaml:"max_inflight"`
-	// ObserveGrace: a request sent less than this long before a /slots poll is
-	// assumed not to show in that poll yet and is counted on top of it.
-	ObserveGrace Duration `yaml:"observe_grace"`
+	// ObserveTimeout: a request the router sent counts as an extra busy slot
+	// until /slots shows one more busy slot for it, or until this long has
+	// passed (llama-server tokenizes before a request takes a slot, which can
+	// take seconds for a large prompt).
+	ObserveTimeout Duration `yaml:"observe_timeout"`
 }
 
 // Load reads, defaults and validates a config file. Environment variables named
@@ -255,8 +270,9 @@ func (c *Config) applyDefaults() {
 	if c.Estimate.RejectSlack == 0 {
 		c.Estimate.RejectSlack = 1.25
 	}
-	if c.Queue.MaxSize == 0 {
-		c.Queue.MaxSize = 256
+	if c.Queue.MaxSize == nil {
+		n := 256
+		c.Queue.MaxSize = &n
 	}
 	if c.Queue.Timeout == 0 {
 		c.Queue.Timeout = Duration(time.Hour)
@@ -331,8 +347,8 @@ func (c *Config) applyDefaults() {
 		if p.FallbackSlots == 0 {
 			p.FallbackSlots = 1
 		}
-		if p.ObserveGrace == 0 {
-			p.ObserveGrace = Duration(500 * time.Millisecond)
+		if p.ObserveTimeout == 0 {
+			p.ObserveTimeout = Duration(30 * time.Second)
 		}
 	}
 }
@@ -389,7 +405,7 @@ func (c *Config) validate() error {
 	if c.Estimate.BytesPerToken <= 0 || c.Estimate.RejectSlack < 1 {
 		errs = append(errs, errors.New("estimate.bytes_per_token must be > 0 and estimate.reject_slack >= 1"))
 	}
-	if c.Queue.MaxSize < 0 {
+	if c.Queue.Size() < 0 {
 		errs = append(errs, errors.New("queue.max_size must be >= 0"))
 	}
 	return errors.Join(errs...)
@@ -399,6 +415,11 @@ func (c *Config) resolve(getenv func(string) string) error {
 	global := ""
 	if c.PollAPIKeyEnv != "" {
 		global = getenv(c.PollAPIKeyEnv)
+		if global == "" {
+			// Without the key every /slots poll gets a 401 and the router silently
+			// falls back to counting only its own requests.
+			return fmt.Errorf("poll_api_key_env: environment variable %s is empty", c.PollAPIKeyEnv)
+		}
 	}
 	for i := range c.Backends {
 		b := &c.Backends[i]

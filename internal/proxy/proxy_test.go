@@ -37,8 +37,10 @@ type fakeLlama struct {
 	ctxs    []int
 	srv     *httptest.Server
 	healthy atomic.Bool
-	active  atomic.Int32
-	served  atomic.Int32
+	// breakStream drops the connection after the first SSE event.
+	breakStream atomic.Bool
+	active      atomic.Int32
+	served      atomic.Int32
 
 	mu       sync.Mutex
 	gate     chan struct{}
@@ -85,6 +87,9 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"n\":1}\n\n")
 		w.(http.Flusher).Flush()
+		if f.breakStream.Load() {
+			panic(http.ErrAbortHandler)
+		}
 		f.mu.Lock()
 		gate := f.gate
 		f.mu.Unlock()
@@ -108,9 +113,28 @@ func (f *fakeLlama) open() {
 }
 
 type rig struct {
-	url string
-	bal *balancer.Balancer
-	reg *metrics.Registry
+	url  string
+	bal  *balancer.Balancer
+	reg  *metrics.Registry
+	logs *syncBuf
+}
+
+// syncBuf collects log output from several goroutines.
+type syncBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func newRig(t *testing.T, extra string, urls ...string) *rig {
@@ -143,10 +167,12 @@ func newRigHealth(t *testing.T, extra, health string, urls ...string) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logs := &syncBuf{}
+	var lw io.Writer = logs
 	if testing.Verbose() {
-		log = slog.New(slog.NewTextHandler(os.Stderr, nil))
+		lw = io.MultiWriter(logs, os.Stderr)
 	}
+	log := slog.New(slog.NewJSONHandler(lw, nil))
 	reg := metrics.New()
 	bal := balancer.New(cfg, log, reg)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -155,7 +181,7 @@ func newRigHealth(t *testing.T, extra, health string, urls ...string) *rig {
 	t.Cleanup(func() { cancel(); <-done })
 	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
 	t.Cleanup(srv.Close)
-	r := &rig{url: srv.URL, bal: bal, reg: reg}
+	r := &rig{url: srv.URL, bal: bal, reg: reg, logs: logs}
 	// Wait for the first /slots poll of every reachable backend.
 	eventually(t, func() bool {
 		for _, be := range bal.Status().Backends {
@@ -245,6 +271,29 @@ func TestStreamingIsNotBuffered(t *testing.T) {
 	}
 	if ev := readEvent(t, br); ev != "data: [DONE]\n" {
 		t.Fatalf("last event %q", ev)
+	}
+}
+
+// A stream that breaks after the upstream status was sent is logged with that
+// status, not 0.
+func TestBrokenStreamLogsUpstreamStatus(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	a.breakStream.Store(true)
+	r := newRig(t, "", a.srv.URL)
+	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var line map[string]any
+	eventually(t, func() bool {
+		for _, l := range strings.Split(r.logs.String(), "\n") {
+			if strings.Contains(l, `"msg":"request"`) {
+				return json.Unmarshal([]byte(l), &line) == nil
+			}
+		}
+		return false
+	})
+	if line["status"] != float64(200) || !strings.Contains(fmt.Sprint(line["error"]), "upstream stream") {
+		t.Fatalf("log line %v, want status 200 with an upstream stream error", line)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,5 +106,37 @@ backends:
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after the stream ended")
+	}
+}
+
+// The first SIGTERM starts the drain; a second one exits at once instead of
+// waiting out drain_timeout.
+func TestSecondSignalExits(t *testing.T) {
+	exited := make(chan int, 1)
+	ctx, stop := shutdownSignals(slog.New(slog.NewTextHandler(io.Discard, nil)), func(code int) { exited <- code })
+	defer stop()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("first signal did not start the drain")
+	}
+	select {
+	case <-exited:
+		t.Fatal("exited on the first signal")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code := <-exited:
+		if code != 1 {
+			t.Fatalf("exit code %d, want 1", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second signal did not exit")
 	}
 }

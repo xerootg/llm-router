@@ -129,8 +129,14 @@ func Decide(views []View, r Request, p Policy) Decision {
 	if r.Priority {
 		// Never spilled: the first usable backend that can hold the prompt at all,
 		// whatever its free slots (the backend keeps a reserve for priority clients).
+		// The prompt is clamped like need above: an estimate within the reject
+		// slack of the largest slot must route, since waiting cannot make it fit.
+		prompt := r.PromptTokens
+		if known {
+			prompt = min(prompt, maxAll)
+		}
 		for i, v := range views {
-			if usable(v) && (v.MaxCtx == 0 || r.PromptTokens <= v.MaxCtx) {
+			if usable(v) && (v.MaxCtx == 0 || prompt <= v.MaxCtx) {
 				return route(i, ReasonPriority)
 			}
 		}

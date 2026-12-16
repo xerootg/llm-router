@@ -80,10 +80,9 @@ func (b *backend) view(now time.Time) View {
 	}
 	// Requests this router sent that the snapshot cannot show yet take a free
 	// slot each: the smallest that holds them (best fit), else the largest.
-	cut := b.snap.sentAt.Add(-c.ObserveGrace.D())
 	var unseen []int
 	for _, l := range b.leases {
-		if l.start.After(cut) {
+		if b.unseen(l, now) {
 			unseen = append(unseen, l.need)
 		}
 	}
@@ -103,6 +102,66 @@ func (b *backend) view(now time.Time) View {
 		v.Free = append(v.Free[:pick], v.Free[pick+1:]...)
 	}
 	return v
+}
+
+// busy counts the processing slots of a snapshot.
+func (s *snapshot) busy() int {
+	n := 0
+	for _, sl := range s.slots {
+		if sl.IsProcessing {
+			n++
+		}
+	}
+	return n
+}
+
+// unseen reports whether lease l is not yet visible in /slots. A lease stays
+// unseen until a snapshot taken after it started shows as many busy slots as
+// the backend should have with it running (see expectedBusy), or until
+// observe_timeout passes. llama-server tokenizes a prompt before the request
+// takes a slot, so a large prompt can be invisible for seconds; a time window
+// alone would hand its slot out twice. Caller holds the balancer lock.
+func (b *backend) unseen(l *Lease, now time.Time) bool {
+	return !l.seen && now.Sub(l.start) < b.cfg.Capacity.ObserveTimeout.D()
+}
+
+// expectedBusy is the busy count /slots should show once a lease granted now
+// is visible: the current snapshot's busy slots, plus every lease still
+// unseen, plus the new one. Caller holds the balancer lock.
+func (b *backend) expectedBusy(now time.Time) int {
+	n := 1
+	if b.snap != nil {
+		n += b.snap.busy()
+	}
+	for _, l := range b.leases {
+		if b.unseen(l, now) {
+			n++
+		}
+	}
+	return n
+}
+
+// observe stores a new snapshot and marks the leases it shows as seen.
+// Caller holds the balancer lock.
+func (b *backend) observe(s *snapshot) {
+	b.snap = s
+	busy := s.busy()
+	for _, l := range b.leases {
+		if !l.seen && s.sentAt.After(l.start) && busy >= l.expectBusy {
+			l.seen = true
+		}
+	}
+}
+
+// forget drops a finished lease. Leases that started after it counted it in
+// their expected busy count, so theirs drops by one.
+func (b *backend) forget(gone *Lease) {
+	delete(b.leases, gone.id)
+	for _, l := range b.leases {
+		if !l.seen && l.id > gone.id {
+			l.expectBusy--
+		}
+	}
 }
 
 func (b *backend) mode(now time.Time) string {

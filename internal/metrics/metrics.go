@@ -146,7 +146,7 @@ func (r *Registry) Write(w io.Writer) error {
 					if i > 0 {
 						b.WriteByte(',')
 					}
-					fmt.Fprintf(&b, "%s=%s", l, strconv.Quote(s.lv[i]))
+					fmt.Fprintf(&b, "%s=\"%s\"", l, labelEscaper.Replace(s.lv[i]))
 				}
 				b.WriteByte('}')
 			}
@@ -158,6 +158,10 @@ func (r *Registry) Write(w io.Writer) error {
 	_, err := io.WriteString(w, b.String())
 	return err
 }
+
+// labelEscaper escapes a label value for the Prometheus text format, which
+// knows only \\, \" and \n. Other bytes, UTF-8 included, are written as is.
+var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 func formatFloat(v float64) string {
 	switch {

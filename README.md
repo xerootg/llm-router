@@ -7,7 +7,7 @@ size and quality and sends each request to the best backend that can take it **n
 - **Health first, with hysteresis.** A backend goes down after `fall` failed checks in a row and comes
   back after `rise` good ones, so one slow `/health` while the server decodes does not move traffic.
 - **Real slot capacity.** It polls each backend's `/slots` about once a second for busy and free slots
-  and each slot's context size, and counts the requests it sent since the last poll so it never
+  and each slot's context size, and counts the requests it sent until `/slots` shows them busy, so it never
   over-assigns. Without `/slots` it falls back to counting its own in-flight requests (like a
   `maxconn`).
 - **Size fit.** It estimates the request size cheaply (body bytes / 3, a fixed cost per inline image,
@@ -29,7 +29,7 @@ size and quality and sends each request to the best backend that can take it **n
 - **Connect retry.** A refused connection is retried on the next backend before anything is sent to the
   client.
 - **Graceful shutdown.** On SIGTERM, `/readyz` fails, the listener closes, and running streams finish
-  (up to `shutdown.drain_timeout`).
+  (up to `shutdown.drain_timeout`). A second SIGTERM or SIGINT exits at once.
 
 Traefik and similar proxies cannot do this: their plugins are middlewares, not balancers, and their
 balancers know nothing about slots. Run llm-router as a normal service and point your ingress at it.
@@ -38,8 +38,11 @@ balancers know nothing about slots. Run llm-router as a normal service and point
 
 ```sh
 go build -o llm-router ./cmd/llm-router
-LLM_ROUTER_POLL_KEY=... ./llm-router -config examples/config.yaml
+# The example config reads two keys from the environment: the key the router
+# sends to /slots, and the API key of the example priority client.
+export LLM_ROUTER_POLL_KEY=... ASSISTANT_API_KEY=...
 ./llm-router -config examples/config.yaml -check   # validate only
+./llm-router -config examples/config.yaml
 ```
 
 Container image (linux/amd64 and linux/arm64): `ghcr.io/xerootg/llm-router`.
@@ -47,7 +50,8 @@ Container image (linux/amd64 and linux/arm64): `ghcr.io/xerootg/llm-router`.
 ```sh
 docker run --rm -p 8080:8080 -p 9090:9090 \
   -v "$PWD/config.yaml:/etc/llm-router/config.yaml:ro" \
-  -e LLM_ROUTER_POLL_KEY=... ghcr.io/xerootg/llm-router:main
+  -e LLM_ROUTER_POLL_KEY=... -e ASSISTANT_API_KEY=... \
+  ghcr.io/xerootg/llm-router:main
 ```
 
 Clients talk to the router exactly as they would to a backend (`/v1/chat/completions`,

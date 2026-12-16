@@ -52,13 +52,17 @@ backends:
 
 func TestParseErrors(t *testing.T) {
 	tests := map[string]string{
-		"no backends":   `listen: ":1"`,
-		"unknown field": "backends: [{name: a, url: 'http://x.example', bogus: 1}]",
-		"bad url":       "backends: [{name: a, url: 'ftp://x.example'}]",
-		"duplicate":     "backends: [{name: a, url: 'http://x.example'}, {name: a, url: 'http://y.example'}]",
-		"bad duration":  "backends: [{name: a, url: 'http://x.example', health: {interval: soon}}]",
-		"two key kinds": "clients: [{name: c, key_env: A, key_sha256: B}]\nbackends: [{name: a, url: 'http://x.example'}]",
-		"empty key env": "clients: [{name: c, key_env: MISSING}]\nbackends: [{name: a, url: 'http://x.example'}]",
+		"no backends":              `listen: ":1"`,
+		"unknown field":            "backends: [{name: a, url: 'http://x.example', bogus: 1}]",
+		"bad url":                  "backends: [{name: a, url: 'ftp://x.example'}]",
+		"duplicate":                "backends: [{name: a, url: 'http://x.example'}, {name: a, url: 'http://y.example'}]",
+		"bad duration":             "backends: [{name: a, url: 'http://x.example', health: {interval: soon}}]",
+		"two key kinds":            "clients: [{name: c, key_env: A, key_sha256: B}]\nbackends: [{name: a, url: 'http://x.example'}]",
+		"empty key env":            "clients: [{name: c, key_env: MISSING}]\nbackends: [{name: a, url: 'http://x.example'}]",
+		"empty poll key env":       "poll_api_key_env: MISSING\nbackends: [{name: a, url: 'http://x.example'}]",
+		"negative poll interval":   "backends: [{name: a, url: 'http://x.example', capacity: {poll_interval: -1s}}]",
+		"negative health interval": "backends: [{name: a, url: 'http://x.example', health: {interval: -10s}}]",
+		"negative queue size":      "queue: {max_size: -1}\nbackends: [{name: a, url: 'http://x.example'}]",
 	}
 	for name, y := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -66,6 +70,22 @@ func TestParseErrors(t *testing.T) {
 				t.Fatal("expected an error")
 			}
 		})
+	}
+}
+
+func TestQueueSize(t *testing.T) {
+	for y, want := range map[string]int{
+		"":                        256,
+		"queue: {max_size: 0}\n":  0,
+		"queue: {max_size: 12}\n": 12,
+	} {
+		c, err := Parse([]byte(y+"backends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Queue.Size(); got != want {
+			t.Errorf("%q: queue size %d, want %d", y, got, want)
+		}
 	}
 }
 

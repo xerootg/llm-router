@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -72,7 +73,7 @@ func main() {
 		log.Error("listen", "error", err)
 		os.Exit(1)
 	}
-	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	sigCtx, stopSig := shutdownSignals(log, os.Exit)
 	defer stopSig()
 	if err := run(sigCtx, pl, al, cfg, clients, log); err != nil {
 		log.Error("exit", "error", err)
@@ -173,6 +174,39 @@ func run(stop context.Context, pl, al net.Listener, cfg *config.Config, clients 
 	_ = adminSrv.Shutdown(context.Background())
 	log.Info("stopped")
 	return nil
+}
+
+// shutdownSignals returns a context that ends at the first SIGTERM or SIGINT,
+// which starts the drain. A second signal calls exit(1) at once, so an
+// operator is never stuck behind a long drain_timeout. stop unregisters.
+func shutdownSignals(log *slog.Logger, exit func(int)) (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 2)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+	quit := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-ch:
+			log.Info("signal received, draining; send it again to exit at once", "signal", sig.String())
+			cancel()
+		case <-quit:
+			return
+		}
+		select {
+		case sig := <-ch:
+			log.Warn("second signal, exiting without finishing running requests", "signal", sig.String())
+			exit(1)
+		case <-quit:
+		}
+	}()
+	var once sync.Once
+	return ctx, func() {
+		once.Do(func() {
+			signal.Stop(ch)
+			close(quit)
+			cancel()
+		})
+	}
 }
 
 func serve(s *http.Server, l net.Listener) error {

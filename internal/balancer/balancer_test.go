@@ -212,7 +212,7 @@ backends:
   - name: a
     url: http://backend-a.example:8080
     reserve_slots: 1
-    capacity: {observe_grace: 500ms, stale_after: 10s}
+    capacity: {observe_timeout: 30s, stale_after: 10s}
 `)
 	be := b.backends[0]
 	snap := func(at time.Time, busy ...bool) {
@@ -222,7 +222,7 @@ backends:
 			s.slots = append(s.slots, slotInfo{ID: i, NCtx: c, IsProcessing: i < len(busy) && busy[i]})
 		}
 		b.mu.Lock()
-		be.snap = s
+		be.observe(s)
 		b.mu.Unlock()
 	}
 	snap(*now)
@@ -261,6 +261,124 @@ backends:
 		t.Fatalf("stale: mode %s free %v, want fallback with 0 (1 slot, 1 lease)", mode, v.Free)
 	}
 	l.Release(true)
+}
+
+// A large prompt can stay invisible in /slots for seconds while llama-server
+// tokenizes it. The lease must keep its slot until /slots shows one more busy
+// slot, however long that takes (up to observe_timeout).
+func TestSlowToAppearLeaseKeepsItsSlot(t *testing.T) {
+	b, now := newTestBalancer(t, `
+backends:
+  - name: a
+    url: http://backend-a.example:8080
+    reserve_slots: 1
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+  - name: b
+    url: http://backend-b.example:8080
+    reserve_slots: 1
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+`)
+	snap := func(be *backend, busy int) {
+		s := &snapshot{sentAt: *now, gotAt: *now}
+		for i := range 5 {
+			s.slots = append(s.slots, slotInfo{ID: i, NCtx: 1_000_000, IsProcessing: i < busy})
+		}
+		b.mu.Lock()
+		be.observe(s)
+		b.mu.Unlock()
+	}
+	a, bb := b.backends[0], b.backends[1]
+	// a: 3 busy (other clients), 2 free; b: idle.
+	snap(a, 3)
+	snap(bb, 0)
+	small := Ask{PromptTokens: 1000, NeedTokens: 2000}
+	r1 := acquire(t, b, Ask{PromptTokens: 800_000, NeedTokens: 800_000})
+	if r1.Backend != "a" {
+		t.Fatalf("r1 on %s, want a", r1.Backend)
+	}
+	// Polls well after the request was sent still show 3 busy: R1 is tokenizing.
+	for _, step := range []time.Duration{600 * time.Millisecond, 2 * time.Second, 5 * time.Second} {
+		*now = now.Add(step)
+		snap(a, 3)
+		snap(bb, 0)
+		r2 := acquire(t, b, small)
+		if r2.Backend != "b" || r2.Reason != ReasonSpill {
+			t.Fatalf("after %v: r2 on %s/%s, want b/spill (a's last free slot is the reserve)", step, r2.Backend, r2.Reason)
+		}
+		r2.Release(false)
+	}
+	// R1 now takes its slot: 4 busy. a has only the reserve left, still spill.
+	*now = now.Add(time.Second)
+	snap(a, 4)
+	r2 := acquire(t, b, small)
+	if r2.Backend != "b" {
+		t.Fatalf("r1 visible: r2 on %s, want b", r2.Backend)
+	}
+	r2.Release(false)
+	// One of the other clients finishes: 3 busy including R1, a has room again.
+	*now = now.Add(time.Second)
+	snap(a, 3)
+	r3 := acquire(t, b, small)
+	if r3.Backend != "a" || r3.Reason != ReasonPreferred {
+		t.Fatalf("after another finished: r3 on %s/%s, want a/preferred", r3.Backend, r3.Reason)
+	}
+	r3.Release(false)
+	r1.Release(false)
+}
+
+// A lease that never shows (e.g. the backend queued it) stops counting after
+// observe_timeout, and a finished earlier lease lowers the expected busy count
+// of later ones so they are recognised when they appear.
+func TestUnseenLeaseTimeoutAndRelease(t *testing.T) {
+	b, now := newTestBalancer(t, `
+backends:
+  - name: a
+    url: http://backend-a.example:8080
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+`)
+	be := b.backends[0]
+	snap := func(busy int) {
+		s := &snapshot{sentAt: *now, gotAt: *now}
+		for i := range 4 {
+			s.slots = append(s.slots, slotInfo{ID: i, NCtx: 1000, IsProcessing: i < busy})
+		}
+		b.mu.Lock()
+		be.observe(s)
+		b.mu.Unlock()
+	}
+	free := func() int {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(be.view(*now).Free)
+	}
+	snap(0)
+	l1 := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	*now = now.Add(time.Millisecond)
+	l2 := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	*now = now.Add(time.Second)
+	snap(1) // only l1 visible
+	if got := free(); got != 2 {
+		t.Fatalf("free = %d, want 2 (1 busy + l2 unseen)", got)
+	}
+	l1.Release(false)
+	*now = now.Add(time.Second)
+	snap(1) // l1 gone, l2 visible: same busy count
+	if got := free(); got != 3 {
+		t.Fatalf("free = %d, want 3 (l2 recognised after l1 ended)", got)
+	}
+	l2.Release(false)
+	l3 := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	*now = now.Add(time.Second)
+	snap(0)
+	if got := free(); got != 3 {
+		t.Fatalf("free = %d, want 3 (l3 unseen)", got)
+	}
+	*now = now.Add(31 * time.Second)
+	snap(0)
+	if got := free(); got != 4 {
+		t.Fatalf("free = %d, want 4 (l3 past observe_timeout)", got)
+	}
+	l3.Release(false)
 }
 
 func TestAffinityRecordedOnSuccess(t *testing.T) {

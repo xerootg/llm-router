@@ -118,6 +118,9 @@ func writeError(w http.ResponseWriter, status int, typ, code, msg string) {
 // requestLog accumulates the fields of the one log line per request.
 type requestLog struct {
 	attrs []any
+	// status is the response status for the log line. forward sets it as soon
+	// as the upstream status is sent, so a stream that breaks later still logs it.
+	status int
 }
 
 func (l *requestLog) add(kv ...any) { l.attrs = append(l.attrs, kv...) }
@@ -129,9 +132,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id = newID()
 	}
 	rl := &requestLog{}
-	status := 0
 	defer func() {
-		rl.add("status", status, "duration_ms", time.Since(start).Milliseconds())
+		rl.add("status", rl.status, "duration_ms", time.Since(start).Milliseconds())
 		p.log.Info("request", append([]any{"id", id, "method", r.Method, "path", r.URL.Path}, rl.attrs...)...)
 	}()
 
@@ -152,11 +154,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			status = http.StatusRequestEntityTooLarge
-			writeError(w, status, "invalid_request_error", "body_too_large", "request body exceeds max_body_bytes")
+			rl.status = http.StatusRequestEntityTooLarge
+			writeError(w, rl.status, "invalid_request_error", "body_too_large", "request body exceeds max_body_bytes")
 			return
 		}
-		status = 499
+		rl.status = 499
 		rl.add("error", "reading request body: "+err.Error())
 		return
 	}
@@ -179,7 +181,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for attempt := 1; ; attempt++ {
 		lease, dec, err := p.bal.Acquire(r.Context(), ask)
 		if err != nil {
-			status = p.acquireError(w, err, dec, rl)
+			rl.status = p.acquireError(w, err, dec, rl)
 			return
 		}
 		rl.add("backend", lease.Backend, "reason", lease.Reason, "attempt", attempt)
@@ -187,7 +189,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rl.add("queued_ms", lease.Queued.Milliseconds())
 		}
 		var retry bool
-		status, retry = p.forward(w, r, body, id, lease, rl)
+		rl.status, retry = p.forward(w, r, body, id, lease, rl)
 		if !retry {
 			return
 		}
@@ -303,6 +305,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	}
 	h.Set("X-Request-Id", id)
 	w.WriteHeader(resp.StatusCode)
+	rl.status = resp.StatusCode
 	p.mResponses.Inc(lease.Backend, strconv.Itoa(resp.StatusCode))
 
 	rc := http.NewResponseController(w)

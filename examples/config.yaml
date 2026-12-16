@@ -18,7 +18,7 @@ estimate:
   reject_slack: 1.25        # refuse (413) only above 1.25 x the largest slot
 
 queue:
-  max_size: 256
+  max_size: 256             # 0 = no queue: 503 at once when nothing has room
   timeout: 1h               # wait for a free slot instead of failing
 
 affinity:
@@ -70,7 +70,7 @@ backends:
       poll_interval: 1s
       poll_timeout: 5s
       stale_after: 10s       # older /slots answers are ignored -> fallback below
-      observe_grace: 500ms
+      observe_timeout: 30s   # max time a sent request may be invisible in /slots
       fallback_slots: 5      # used while /slots is unavailable
       fallback_slot_ctx: 1048576
       max_inflight: 0        # optional hard cap on this router's requests (0 = none)

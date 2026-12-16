@@ -53,6 +53,10 @@ type Lease struct {
 	once     sync.Once
 	tracked  bool
 	priority bool
+	// seen and expectBusy track when /slots starts to show the lease
+	// (backend.observe). Guarded by Balancer.mu.
+	seen       bool
+	expectBusy int
 }
 
 // Release returns the slot. served reports a successful response, which
@@ -284,7 +288,7 @@ func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
 			}
 			be.pollErr = ""
 			failures = 0
-			be.snap = &snapshot{sentAt: sent, gotAt: b.now(), slots: slots}
+			be.observe(&snapshot{sentAt: sent, gotAt: b.now(), slots: slots})
 			b.dispatchLocked()
 		}
 		b.mu.Unlock()
@@ -372,6 +376,7 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		priority: a.Priority,
 	}
 	if l.tracked {
+		l.expectBusy = be.expectedBusy(now)
 		be.leases[l.id] = l
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
@@ -399,7 +404,7 @@ func (b *Balancer) Acquire(ctx context.Context, a Ask) (*Lease, Decision, error)
 		}
 		return nil, d, ErrUnreachable
 	}
-	if len(b.waiters) >= b.cfg.Queue.MaxSize {
+	if len(b.waiters) >= b.cfg.Queue.Size() {
 		b.mu.Unlock()
 		b.mRejected.Inc("queue_full")
 		return nil, d, ErrQueueFull
@@ -487,7 +492,7 @@ func (b *Balancer) dispatchLocked() {
 func (b *Balancer) release(l *Lease, served bool) {
 	b.mu.Lock()
 	if l.tracked {
-		delete(l.be.leases, l.id)
+		l.be.forget(l)
 	}
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, b.now())
