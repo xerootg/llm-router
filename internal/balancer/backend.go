@@ -18,6 +18,9 @@ type slotInfo struct {
 	ID           int  `json:"id"`
 	NCtx         int  `json:"n_ctx"`
 	IsProcessing bool `json:"is_processing"`
+	// Prompt tokens of the sequence the slot currently holds (the cached
+	// prompt included). Zero while the slot has never seen a request.
+	NPromptTokens int `json:"n_prompt_tokens"`
 }
 
 type snapshot struct {
@@ -111,6 +114,26 @@ func (s *snapshot) busy() int {
 		if sl.IsProcessing {
 			n++
 		}
+	}
+	return n
+}
+
+// ctxInUse is the deepest prompt any slot of the snapshot currently holds.
+// Generated tokens are not visible on /slots, so this undercounts a long
+// decode by its output so far.
+func (s *snapshot) ctxInUse() int {
+	n := 0
+	for _, sl := range s.slots {
+		n = max(n, sl.NPromptTokens)
+	}
+	return n
+}
+
+// ctxCapacity is the largest window any slot of the snapshot offers.
+func (s *snapshot) ctxCapacity() int {
+	n := 0
+	for _, sl := range s.slots {
+		n = max(n, sl.NCtx)
 	}
 	return n
 }

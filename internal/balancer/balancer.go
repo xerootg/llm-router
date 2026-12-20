@@ -166,6 +166,22 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
 			emit(float64(len(be.leases)), be.cfg.Name)
 		}))
+	reg.GaugeFunc("llm_router_backend_ctx_in_use", "Deepest prompt any polled slot currently holds, in tokens (generated tokens are not visible on /slots).", []string{"backend"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			var n float64
+			if be.slotsFresh(now) {
+				n = float64(be.snap.ctxInUse())
+			}
+			emit(n, be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_ctx_capacity", "Largest context window any polled slot offers, in tokens.", []string{"backend"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			var n float64
+			if be.slotsFresh(now) {
+				n = float64(be.snap.ctxCapacity())
+			}
+			emit(n, be.cfg.Name)
+		}))
 	reg.GaugeFunc("llm_router_backend_capacity_mode", "1 for the capacity source in use: slots (polled) or fallback (in-flight count).", []string{"backend", "mode"},
 		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
 			m := be.mode(now)
