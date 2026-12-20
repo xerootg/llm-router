@@ -38,6 +38,8 @@ type Proxy struct {
 	mResponses *metrics.Vec
 	mUpstream  *metrics.Vec
 	mRetries   *metrics.Vec
+	mTtftSum   *metrics.Vec
+	mTtftCount *metrics.Vec
 }
 
 // New builds the proxy. clients maps hex SHA-256 of API keys to clients.
@@ -66,6 +68,8 @@ func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.C
 		mResponses: reg.Counter("llm_router_responses_total", "Responses by backend and status code.", "backend", "code"),
 		mUpstream:  reg.Counter("llm_router_upstream_errors_total", "Upstream failures by kind (connect, request, stream, idle_timeout).", "backend", "kind"),
 		mRetries:   reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
+		mTtftSum:   reg.Counter("llm_router_ttft_seconds_sum", "Sum of request-to-first-byte latency for responses that began with a successful status, by backend.", "backend"),
+		mTtftCount: reg.Counter("llm_router_ttft_seconds_count", "Responses that produced a first byte with a successful status, by backend.", "backend"),
 	}
 }
 
@@ -189,7 +193,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rl.add("queued_ms", lease.Queued.Milliseconds())
 		}
 		var retry bool
-		rl.status, retry = p.forward(w, r, body, id, lease, rl)
+		rl.status, retry = p.forward(w, r, body, id, lease, rl, start)
 		if !retry {
 			return
 		}
@@ -229,8 +233,9 @@ func isDialError(err error) bool {
 // forward sends the request to the leased backend and streams the answer. It
 // returns the status written and whether the caller should retry on another
 // backend (only when the connection was refused, before anything was sent to
-// the client).
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, rl *requestLog) (int, bool) {
+// the client). start is when the client's request arrived: the first byte of
+// the answer measures queue wait, tokenization and prefill together.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, rl *requestLog, start time.Time) (int, bool) {
 	served := false
 	defer func() { lease.Release(served) }()
 
@@ -312,9 +317,15 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	_ = rc.Flush()
 	buf := make([]byte, 32<<10)
 	var n int64
+	var ttftDone bool
 	for {
 		k, rerr := resp.Body.Read(buf)
 		if k > 0 {
+			if !ttftDone && resp.StatusCode < 400 {
+				ttftDone = true
+				p.mTtftSum.Add(time.Since(start).Seconds(), lease.Backend)
+				p.mTtftCount.Inc(lease.Backend)
+			}
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
 				rl.add("bytes", n, "error", "client disconnected during the response")

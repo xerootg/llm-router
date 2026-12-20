@@ -5,9 +5,11 @@ package balancer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -405,5 +407,61 @@ func TestAffinityRecordedOnSuccess(t *testing.T) {
 	l = acquire(t, b, Ask{PromptTokens: 100, NeedTokens: 200, ConversationKey: "fresh"})
 	if l.Reason != ReasonPreferred {
 		t.Fatalf("failed response recorded affinity: %s", l.Reason)
+	}
+}
+
+func TestContextGauges(t *testing.T) {
+	reg := metrics.New()
+	b := New(testConfig(t, twoBackends), slog.New(slog.NewTextHandler(io.Discard, nil)), reg)
+	be := b.backends[0]
+	now := time.Unix(1_000_000, 0)
+	b.now = func() time.Time { return now }
+
+	// write renders the registry and returns family -> backend -> value.
+	write := func() map[string]map[string]float64 {
+		out := map[string]map[string]float64{}
+		var text strings.Builder
+		if err := reg.Write(&text); err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(text.String(), "\n") {
+			fam, rest, ok := strings.Cut(line, " ")
+			if !ok || !strings.HasPrefix(fam, "llm_router_backend_ctx") {
+				continue
+			}
+			fam, labels, found := strings.Cut(fam, "{")
+			backend := ""
+			if found {
+				_, backend, _ = strings.Cut(strings.Trim(labels, `}"`), "=")
+				backend = strings.Trim(backend, `"`)
+			}
+			var v float64
+			fmt.Sscanf(rest, "%g", &v)
+			if out[fam] == nil {
+				out[fam] = map[string]float64{}
+			}
+			out[fam][backend] = v
+		}
+		return out
+	}
+
+	// Fresh snapshot: the deepest slot prompt and the largest window.
+	be.observe(&snapshot{sentAt: now, gotAt: now, slots: []slotInfo{
+		{ID: 0, NCtx: 1000000, NPromptTokens: 5000},
+		{ID: 1, NCtx: 200000, NPromptTokens: 120000, IsProcessing: true},
+	}})
+	got := write()
+	if got["llm_router_backend_ctx_in_use"]["big"] != 120000 || got["llm_router_backend_ctx_capacity"]["big"] != 1000000 {
+		t.Fatalf("big gauges %v", got)
+	}
+	if got["llm_router_backend_ctx_in_use"]["small"] != 0 {
+		t.Fatalf("small has no snapshot: %v", got)
+	}
+
+	// A stale snapshot reports zero rather than a number the router no longer sees.
+	now = now.Add(10 * time.Minute)
+	got = write()
+	if got["llm_router_backend_ctx_in_use"]["big"] != 0 || got["llm_router_backend_ctx_capacity"]["big"] != 0 {
+		t.Fatalf("stale gauges %v", got)
 	}
 }

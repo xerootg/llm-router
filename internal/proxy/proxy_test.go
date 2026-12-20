@@ -447,3 +447,94 @@ func TestPassthroughAndAffinity(t *testing.T) {
 		t.Fatal("affinity not recorded")
 	}
 }
+
+// renderMetrics writes the registry in Prometheus text format.
+func renderMetrics(t *testing.T, reg *metrics.Registry) string {
+	t.Helper()
+	var sb strings.Builder
+	if err := reg.Write(&sb); err != nil {
+		t.Fatal(err)
+	}
+	return sb.String()
+}
+
+// sample returns the value of the one series of family name whose label
+// values match want (label -> value).
+func sample(t *testing.T, text, name string, want map[string]string) float64 {
+	t.Helper()
+	for line := range strings.SplitSeq(text, "\n") {
+		if !strings.HasPrefix(line, name) {
+			continue
+		}
+		vals, rest, ok := strings.Cut(line, "{")
+		if !ok || vals != name {
+			continue
+		}
+		labels, value, ok := strings.Cut(rest, "}")
+		if !ok {
+			continue
+		}
+		got := map[string]string{}
+		for _, l := range strings.Split(labels, ",") {
+			k, v, ok := strings.Cut(l, "=")
+			if ok {
+				got[k] = strings.Trim(v, `"`)
+			}
+		}
+		matched := true
+		for k, v := range want {
+			if got[k] != v {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		var v float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(value), "%g", &v); err != nil {
+			t.Fatalf("parse %q: %v", value, err)
+		}
+		return v
+	}
+	t.Fatalf("series %s not found in:\n%s", name, text)
+	return 0
+}
+
+func TestTTFTRecorded(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	c := chat(context.Background(), t, r.url, userKey, true, "hi")
+	buf := make([]byte, 64)
+	if _, err := c.Body.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+	c.Body.Close()
+	text := renderMetrics(t, r.reg)
+	if got := sample(t, text, "llm_router_ttft_seconds_count", map[string]string{"backend": "b0"}); got != 1 {
+		t.Fatalf("ttft count %v, want 1", got)
+	}
+	if got := sample(t, text, "llm_router_ttft_seconds_sum", map[string]string{"backend": "b0"}); got <= 0 {
+		t.Fatalf("ttft sum %v, want > 0", got)
+	}
+}
+
+func TestTTFTNotRecordedOnFailure(t *testing.T) {
+	// The backend refuses the connection: the router answers 502 itself, so no
+	// first byte was produced and the TTFT counters stay at zero.
+	r := newRig(t, "", "http://127.0.0.1:1")
+	c := chat(context.Background(), t, r.url, userKey, false, "hi")
+	io.Copy(io.Discard, c.Body)
+	c.Body.Close()
+	if c.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502", c.StatusCode)
+	}
+	// The registry emits a series only once it has a value: no first byte ever
+	// happened, so the TTFT families carry no data line at all.
+	text := renderMetrics(t, r.reg)
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.HasPrefix(line, "llm_router_ttft_seconds_count{") {
+			t.Fatalf("unexpected TTFT series: %s", line)
+		}
+	}
+}
