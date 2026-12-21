@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -727,8 +728,36 @@ func TestDecodeSpeedRecorded(t *testing.T) {
 	}
 	// 46 tokens over about 47 gaps of 2 ms: near 500. A loaded test machine
 	// sleeps longer, never shorter.
-	if got := sample(t, text, "llm_router_decode_tokens_per_second_sum", b); got < 100 || got > 2000 {
-		t.Fatalf("decode speed %v tokens/s, want between 100 and 2000", got)
+	if got := sample(t, text, "llm_router_decode_tokens_per_second_sum", b); got < 30 || got > 700 {
+		t.Fatalf("decode speed %v tokens/s, want between 30 and 700", got)
+	}
+	if !strings.Contains(r.logs.b.String(), `"decode_events":48`) {
+		t.Fatalf("request log has no decode_events 48: %s", r.logs.b.String())
+	}
+}
+
+func TestDecodeSpeed(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	tests := []struct {
+		name   string
+		events int
+		span   time.Duration
+		want   float64
+		wantOK bool
+	}{
+		{"34 events over one second are 32 tokens", 34, time.Second, 32, true},
+		{"one read carries no time", 48, 0, 0, false},
+		{"under a millisecond is no measurement", 48, 999 * time.Microsecond, 0, false},
+		{"too few events", 33, time.Second, 0, false},
+		{"64 events over 200 ms", 64, 200 * time.Millisecond, 310, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := proxy.DecodeSpeed(tc.events, t0, t0.Add(tc.span))
+			if ok != tc.wantOK || math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("DecodeSpeed(%d, %v) = %v, %v; want %v, %v", tc.events, tc.span, got, ok, tc.want, tc.wantOK)
+			}
+		})
 	}
 }
 
