@@ -550,8 +550,10 @@ func TestTTFTRecorded(t *testing.T) {
 
 func TestTTFTNotRecordedOnFailure(t *testing.T) {
 	// The backend refuses the connection: the router answers 502 itself, so no
-	// first byte was produced and the TTFT counters stay at zero.
-	r := newRig(t, "", "http://127.0.0.1:1")
+	// first byte was produced and the TTFT counters stay at zero. Health checks
+	// are off (1h interval): if they marked the backend down before the request,
+	// the request would queue to a timeout (503) instead of testing the dial.
+	r := newRigHealth(t, "", "{interval: 1h, timeout: 200ms, fall: 3, rise: 2}", "http://127.0.0.1:1")
 	c := chat(context.Background(), t, r.url, userKey, false, "hi")
 	io.Copy(io.Discard, c.Body)
 	c.Body.Close()

@@ -40,6 +40,11 @@ type backend struct {
 	snap         *snapshot
 	pollErr      string
 	leases       map[uint64]*Lease
+	// maint is the backend's maintenance lease, nil while it serves normally.
+	maint *maintRecord
+	// passthrough counts the in-flight requests that take no slot (they are
+	// not in leases) so a drain waits for them too.
+	passthrough int
 
 	poke       chan struct{}
 	healthPoke chan struct{}
@@ -60,23 +65,41 @@ func (b *backend) slotsFresh(now time.Time) bool {
 	return b.snap != nil && len(b.snap.slots) > 0 && now.Sub(b.snap.gotAt) <= b.cfg.Capacity.StaleAfter.D()
 }
 
+// routable reports whether the router may send this backend new requests:
+// healthy and not held out by a maintenance lease. Caller holds the balancer
+// lock.
+func (b *backend) routable() bool {
+	return b.hyst.Healthy && b.maint == nil
+}
+
 // view computes what Decide sees. Caller holds the balancer lock.
 func (b *backend) view(now time.Time) View {
-	v := View{Name: b.cfg.Name, Healthy: b.hyst.Healthy, Reserve: b.cfg.ReserveSlots, FastPrefill: b.cfg.FastPrefill}
+	v := View{Name: b.cfg.Name, Healthy: b.routable(), Reserve: b.cfg.ReserveSlots, FastPrefill: b.cfg.FastPrefill}
 	c := b.cfg.Capacity
 	if c.MaxInflight > 0 && len(b.leases) >= c.MaxInflight {
 		v.AtCap = true
+	}
+	// The context size is reported even when the backend is out of rotation,
+	// so requests are still judged too large for the fleet as a whole.
+	if b.slotsFresh(now) {
+		for _, s := range b.snap.slots {
+			v.MaxCtx = max(v.MaxCtx, s.NCtx)
+		}
+	} else {
+		v.MaxCtx = c.FallbackSlotCtx
+	}
+	if !v.Healthy {
+		// Unhealthy or leased out: no slot is usable now.
+		return v
 	}
 	if !b.slotsFresh(now) {
 		n := c.FallbackSlots - len(b.leases)
 		for range max(n, 0) {
 			v.Free = append(v.Free, c.FallbackSlotCtx)
 		}
-		v.MaxCtx = c.FallbackSlotCtx
 		return v
 	}
 	for _, s := range b.snap.slots {
-		v.MaxCtx = max(v.MaxCtx, s.NCtx)
 		if !s.IsProcessing {
 			v.Free = append(v.Free, s.NCtx)
 		}

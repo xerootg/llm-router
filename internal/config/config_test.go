@@ -133,3 +133,43 @@ func TestLongPromptConfig(t *testing.T) {
 		t.Fatal("negative tokens must fail")
 	}
 }
+
+func TestMaintenanceAndAdminKey(t *testing.T) {
+	c, err := Parse([]byte(`
+admin_key_env: ADMIN_KEY
+maintenance: {path: /var/lib/llm-router/leases.json, max_ttl: 2h}
+backends: [{name: a, url: 'http://x.example'}]
+`), env(map[string]string{"ADMIN_KEY": "sekrit"}), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AdminKeyHash != HashKey("sekrit") {
+		t.Fatalf("admin key hash %q", c.AdminKeyHash)
+	}
+	if c.Maintenance.MaxTTL.D() != 2*time.Hour || c.Maintenance.FreeSlots() != 1 || c.Maintenance.Path != "/var/lib/llm-router/leases.json" {
+		t.Fatalf("maintenance defaults: %+v", c.Maintenance)
+	}
+	// With no key configured there is no hash: the lease API fails closed.
+	c, err = Parse([]byte(`backends: [{name: a, url: 'http://x.example'}]`), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AdminKeyHash != "" || c.Maintenance.MaxTTL.D() != 4*time.Hour || c.Maintenance.FreeSlots() != 1 {
+		t.Fatalf("no key: hash %q ttl %v min %d", c.AdminKeyHash, c.Maintenance.MaxTTL.D(), c.Maintenance.FreeSlots())
+	}
+	// An explicit 0 keeps the "another healthy backend" check but drops the
+	// slot minimum.
+	c, err = Parse([]byte("maintenance: {min_free_slots: 0}\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Maintenance.FreeSlots() != 0 {
+		t.Fatalf("explicit min_free_slots 0: %d", c.Maintenance.FreeSlots())
+	}
+	if _, err := Parse([]byte("admin_key_env: MISSING\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile); err == nil {
+		t.Fatal("empty admin key env must fail")
+	}
+	if _, err := Parse([]byte("maintenance: {min_free_slots: -1}\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile); err == nil {
+		t.Fatal("negative min_free_slots must fail")
+	}
+}
