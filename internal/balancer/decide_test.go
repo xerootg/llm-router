@@ -26,7 +26,8 @@ func TestDecide(t *testing.T) {
 		return View{Name: "small", Healthy: true, Free: free, Reserve: 1, MaxCtx: m1}
 	}
 	down := func(v View) View { v.Healthy = false; return v }
-	pol := Policy{RejectSlack: 1.25, AllowDowngrade: true}
+	fast := func(v View) View { v.FastPrefill = true; return v }
+	pol := Policy{RejectSlack: 1.25, AllowDowngrade: true, LongPromptTokens: 16_000}
 
 	tests := []struct {
 		name   string
@@ -95,6 +96,30 @@ func TestDecide(t *testing.T) {
 			nil, Reject, "", ReasonUnreachable},
 		{"zero reserve uses the last slot", []View{{Name: "a", Healthy: true, Free: []int{4096}, MaxCtx: 4096}}, Request{PromptTokens: 100, NeedTokens: 200},
 			nil, Route, "a", ReasonPreferred},
+		// Long-prompt routing: the fast-prefill backend is the second choice and the
+		// conversation's cache sits on the first one.
+		{"long prompt prefers the fast prefill backend over affinity", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+			nil, Route, "big", ReasonLongPrompt},
+		{"long prompt without affinity goes to the fast prefill backend", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000},
+			nil, Route, "big", ReasonLongPrompt},
+		{"small continuation keeps affinity", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 2_000},
+			nil, Route, "small", ReasonAffinity},
+		{"uncached below the threshold keeps affinity", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 15_999},
+			nil, Route, "small", ReasonAffinity},
+		{"fast prefill backend full: affinity wins", []View{small(m1, k200), fast(big(0))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+			nil, Route, "small", ReasonAffinity},
+		{"fast prefill slot too small for the request: normal order", []View{small(m1, k200), fast(big(0))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000},
+			nil, Route, "small", ReasonPreferred},
+		{"fast prefill backend down: normal order", []View{small(m1, k200), down(fast(big(5)))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+			nil, Route, "small", ReasonAffinity},
+		{"threshold 0: rule off", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+			&Policy{RejectSlack: 1.25, AllowDowngrade: true}, Route, "small", ReasonAffinity},
+		{"long prompt does not move priority clients", []View{small(m1, k200), fast(big(5))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Priority: true, Affinity: "small", UncachedTokens: 90_000},
+			nil, Route, "small", ReasonPriority},
+		{"long prompt respects the priority reserve on the fast backend", []View{small(m1, k200), fast(big(1))}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+			nil, Route, "small", ReasonAffinity},
+		{"long prompt with no fitting fast slot queues", []View{{Name: "s", Healthy: true, Free: slots(2, 100_000), Reserve: 1, MaxCtx: 100_000, FastPrefill: true}, {Name: "huge", Healthy: true, Free: nil, MaxCtx: m1}}, Request{PromptTokens: 500_000, NeedTokens: 500_000, UncachedTokens: 500_000},
+			nil, Queue, "", ReasonAllBusy},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,5 +167,17 @@ func TestHysteresis(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDecideLongPromptPrefersAffinityFastBackend(t *testing.T) {
+	// Two fast backends fit; the conversation's cache sits on the second one,
+	// so moving to the first would re-read the prompt for nothing.
+	first := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, FastPrefill: true}
+	second := View{Name: "small", Healthy: true, Free: []int{m1, k200}, Reserve: 1, MaxCtx: m1, FastPrefill: true}
+	d := Decide([]View{first, second}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+		Policy{RejectSlack: 1.25, LongPromptTokens: 16_000})
+	if d.Action != Route || d.Backend != "small" || d.Reason != ReasonLongPrompt {
+		t.Fatalf("got %v %q %q, want route small/long_prompt", d.Action, d.Backend, d.Reason)
 	}
 }

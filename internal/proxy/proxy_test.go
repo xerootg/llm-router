@@ -39,8 +39,10 @@ type fakeLlama struct {
 	healthy atomic.Bool
 	// breakStream drops the connection after the first SSE event.
 	breakStream atomic.Bool
-	active      atomic.Int32
-	served      atomic.Int32
+	// failStatus, when non-zero, answers every chat request with that status.
+	failStatus atomic.Int32
+	active     atomic.Int32
+	served     atomic.Int32
 
 	mu       sync.Mutex
 	gate     chan struct{}
@@ -79,6 +81,10 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("X-Fake", f.name)
+		if st := int(f.failStatus.Load()); st != 0 {
+			http.Error(w, `{"error":"refused"}`, st)
+			return
+		}
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"backend":%q}`, f.name)
@@ -537,4 +543,123 @@ func TestTTFTNotRecordedOnFailure(t *testing.T) {
 			t.Fatalf("unexpected TTFT series: %s", line)
 		}
 	}
+}
+
+// An upstream error response still has body bytes, but only successful
+// responses count toward TTFT.
+func TestTTFTNotRecordedOnErrorStatus(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	a.failStatus.Store(http.StatusInternalServerError)
+	r := newRig(t, "", a.srv.URL)
+	// The backend answers 500 with a body: the router forwards it, and the
+	// body bytes must not count as a first token.
+	resp := chat(context.Background(), t, r.url, userKey, false, "hi")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d, want the backend's 500", resp.StatusCode)
+	}
+	text := renderMetrics(t, r.reg)
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.HasPrefix(line, "llm_router_ttft_seconds_count{") {
+			t.Fatalf("unexpected TTFT series: %s", line)
+		}
+	}
+}
+
+// Long-prompt routing end to end: a big uncached prompt goes to the
+// fast_prefill backend even though it is the second choice, a small
+// continuation stays with the affinity backend, and the metrics and logs carry
+// the new reason and the time to first byte.
+func TestLongPromptRouting(t *testing.T) {
+	slow := newFake(t, "slow", 100000, 100000, 100000)
+	fast := newFake(t, "fast", 100000, 100000, 100000)
+	var b strings.Builder
+	fmt.Fprintf(&b, "poll_api_key_env: POLL\nqueue: {max_size: 8, timeout: 3s}\nlong_prompt: {tokens: 1000}\nclients:\n  - {name: user, key_sha256: %s}\nbackends:\n", config.HashKey(userKey))
+	for i, f := range []*fakeLlama{slow, fast} {
+		flag := ""
+		if i == 1 {
+			flag = "\n    fast_prefill: true"
+		}
+		fmt.Fprintf(&b, `  - name: b%d
+    url: %s%s
+    reserve_slots: 1
+    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
+    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
+`, i, f.srv.URL, flag)
+	}
+	cfg, err := config.Parse([]byte(b.String()), func(k string) string {
+		if k == "POLL" {
+			return pollKey
+		}
+		return ""
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuf{}
+	log := slog.New(slog.NewJSONHandler(logs, nil))
+	reg := metrics.New()
+	bal := balancer.New(cfg, log, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { bal.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
+	t.Cleanup(srv.Close)
+	eventually(t, func() bool {
+		for _, be := range bal.Status().Backends {
+			if be.CapacityMode != "slots" {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 6 kB body: ~2000 estimated prompt tokens, above the 1000-token threshold,
+	// no affinity yet: fast backend (the second choice) with reason long_prompt.
+	big := strings.Repeat("w", 6000)
+	resp := chat(context.Background(), t, srv.URL, userKey, false, big)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/long_prompt" {
+		t.Fatalf("big prompt: %s, want b1/long_prompt", got)
+	}
+
+	// Same conversation again (the key is the first message, and the estimate
+	// did not grow): below the threshold, stays on the fast backend by affinity.
+	resp = chat(context.Background(), t, srv.URL, userKey, false, big)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/affinity" {
+		t.Fatalf("continuation: %s, want b1/affinity", got)
+	}
+
+	// A different conversation with a tiny prompt: normal order (b0).
+	resp = chat(context.Background(), t, srv.URL, userKey, false, "hi")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b0/preferred" {
+		t.Fatalf("small prompt: %s, want b0/preferred", got)
+	}
+
+	text := renderMetrics(t, reg)
+	if got := sample(t, text, "llm_router_ttft_seconds_count", map[string]string{"backend": "b1"}); got != 2 {
+		t.Fatalf("ttft count for b1 %v, want 2", got)
+	}
+	for _, want := range []string{
+		`llm_router_routed_total{backend="b1",reason="long_prompt"} 1`,
+		`llm_router_routed_total{backend="b1",reason="affinity"} 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
+	}
+	eventually(t, func() bool {
+		return strings.Count(logs.String(), `"ttft_ms"`) >= 3
+	})
 }

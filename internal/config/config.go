@@ -58,13 +58,14 @@ type Config struct {
 	// ResponseHeaders adds X-LLM-Router-Backend and X-LLM-Router-Reason to responses.
 	ResponseHeaders *bool `yaml:"response_headers"`
 
-	Estimate Estimate  `yaml:"estimate"`
-	Queue    Queue     `yaml:"queue"`
-	Affinity Affinity  `yaml:"affinity"`
-	Timeouts Timeouts  `yaml:"timeouts"`
-	Shutdown Shutdown  `yaml:"shutdown"`
-	Clients  []Client  `yaml:"clients"`
-	Backends []Backend `yaml:"backends"`
+	Estimate   Estimate   `yaml:"estimate"`
+	Queue      Queue      `yaml:"queue"`
+	Affinity   Affinity   `yaml:"affinity"`
+	LongPrompt LongPrompt `yaml:"long_prompt"`
+	Timeouts   Timeouts   `yaml:"timeouts"`
+	Shutdown   Shutdown   `yaml:"shutdown"`
+	Clients    []Client   `yaml:"clients"`
+	Backends   []Backend  `yaml:"backends"`
 }
 
 // Estimate controls the cheap token estimate made from the request body.
@@ -114,6 +115,16 @@ type Affinity struct {
 	AllowDowngrade *bool `yaml:"allow_downgrade"`
 }
 
+// LongPrompt configures routing by estimated uncached prompt work.
+type LongPrompt struct {
+	// Tokens is the estimated uncached prompt size (the part of the prompt that
+	// cache affinity does not cover; see affinity) at which a non-priority
+	// request prefers a fast_prefill backend that has a free slot. The default
+	// is 16000. The rule only fires when some backend sets fast_prefill; remove
+	// those flags (or raise this) to turn it off.
+	Tokens int `yaml:"tokens"`
+}
+
 // Timeouts for the proxy.
 type Timeouts struct {
 	// Connect is the TCP connect timeout to a backend.
@@ -157,9 +168,13 @@ type Backend struct {
 	// while more than this many slots are free.
 	ReserveSlots int `yaml:"reserve_slots"`
 	// APIKeyEnv names an environment variable with the key used for /slots.
-	APIKeyEnv string   `yaml:"api_key_env"`
-	Health    Health   `yaml:"health"`
-	Capacity  Capacity `yaml:"capacity"`
+	APIKeyEnv string `yaml:"api_key_env"`
+	// FastPrefill marks a backend with a much higher prompt throughput than the
+	// others: requests with a large uncached prompt prefer it while it has a
+	// free slot (see long_prompt).
+	FastPrefill bool     `yaml:"fast_prefill"`
+	Health      Health   `yaml:"health"`
+	Capacity    Capacity `yaml:"capacity"`
 
 	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
 	APIKey string `yaml:"-"`
@@ -295,6 +310,9 @@ func (c *Config) applyDefaults() {
 	if c.Affinity.AllowDowngrade == nil {
 		c.Affinity.AllowDowngrade = boolPtr(true)
 	}
+	if c.LongPrompt.Tokens == 0 {
+		c.LongPrompt.Tokens = 16000
+	}
 	if c.Timeouts.Connect == 0 {
 		c.Timeouts.Connect = Duration(5 * time.Second)
 	}
@@ -407,6 +425,9 @@ func (c *Config) validate() error {
 	}
 	if c.Queue.Size() < 0 {
 		errs = append(errs, errors.New("queue.max_size must be >= 0"))
+	}
+	if c.LongPrompt.Tokens < 0 {
+		errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
 	}
 	return errors.Join(errs...)
 }
