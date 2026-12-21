@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -57,6 +58,15 @@ func newTestBalancerRegistry(t *testing.T, yaml string) (*Balancer, *time.Time, 
 
 // observations sums the _count series of the histogram family name, by label values.
 func observations(t *testing.T, reg *metrics.Registry, name string) map[string]float64 {
+	return series(t, reg, name+"_count")
+}
+
+// sums is the _sum series of the histogram family name, by label values.
+func sums(t *testing.T, reg *metrics.Registry, name string) map[string]float64 {
+	return series(t, reg, name+"_sum")
+}
+
+func series(t *testing.T, reg *metrics.Registry, family string) map[string]float64 {
 	t.Helper()
 	var sb strings.Builder
 	if err := reg.Write(&sb); err != nil {
@@ -64,7 +74,7 @@ func observations(t *testing.T, reg *metrics.Registry, name string) map[string]f
 	}
 	out := map[string]float64{}
 	for line := range strings.SplitSeq(sb.String(), "\n") {
-		if !strings.HasPrefix(line, name+"_count{") {
+		if !strings.HasPrefix(line, family+"{") {
 			continue
 		}
 		_, labels, ok := strings.Cut(line, "{")
@@ -205,7 +215,7 @@ backends:
 }
 
 func TestQueueLimits(t *testing.T) {
-	b, _, reg := newTestBalancerRegistry(t, twoBackends)
+	b, now, reg := newTestBalancerRegistry(t, twoBackends)
 	ask := Ask{PromptTokens: 100, NeedTokens: 200}
 	for range 3 {
 		acquire(t, b, ask)
@@ -219,14 +229,19 @@ func TestQueueLimits(t *testing.T) {
 	errc := make(chan error)
 	go func() { _, _, err := b.Acquire(ctx, ask); errc <- err }()
 	waitQueue(t, b, 1)
+	*now = now.Add(2 * time.Second)
 	cancel()
 	if err := <-errc; !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want canceled", err)
 	}
 	waitQueue(t, b, 0)
-	// Each wait that ended without a slot is one observation of its duration.
+	// Each wait that ended without a slot is one observation of its duration:
+	// the canceled one waited the two seconds the clock moved.
 	if got := observations(t, reg, "llm_router_queue_wait_seconds"); got[`reason="all_busy"`] != 2 {
 		t.Fatalf("queue wait observations after a timeout and a cancel: %v, want 2 for all_busy", got)
+	}
+	if got := sums(t, reg, "llm_router_queue_wait_seconds"); math.Abs(got[`reason="all_busy"`]-2) > 1e-9 {
+		t.Fatalf("queue wait seconds after a timeout and a cancel: %v, want 2 for all_busy", got)
 	}
 	// Queue full.
 	b.cfg.Queue.Timeout = config.Duration(5 * time.Second)
@@ -240,6 +255,10 @@ func TestQueueLimits(t *testing.T) {
 	// Too large for every backend.
 	if _, _, err := b.Acquire(context.Background(), Ask{PromptTokens: 2_000_000, NeedTokens: 2_000_000}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("got %v, want too large", err)
+	}
+	// A refused request never queued, so it is not observed.
+	if got := observations(t, reg, "llm_router_queue_wait_seconds"); got[`reason="all_busy"`] != 2 {
+		t.Fatalf("queue wait observations after refused requests: %v, want 2 for all_busy", got)
 	}
 }
 

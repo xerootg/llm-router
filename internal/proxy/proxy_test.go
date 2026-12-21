@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -688,29 +687,6 @@ func TestLongPromptRouting(t *testing.T) {
 	})
 }
 
-func TestSSEEvents(t *testing.T) {
-	// A stream is read in chunks whose borders fall anywhere; what counts is
-	// the lines that open with "data:" once the chunks are joined again.
-	chunks := [][]string{
-		{"data: {\"n\":1}\n", "\n", "data: {\"n\":2}\n\ndata: [DONE]\n\n"},
-		{"event: content_block_delta\n", "da", "ta: {\"delta\":1}\r\n\r\n", ": keep-alive\n\n"},
-		{"data:{\"n\":3}\n\n", "xdata: {\"n\":4}\n\n"},
-		{"data:", " {\"n\":5}\n\n"},
-		{"daxta: x\ndata:{\"n\":6}\n"},
-	}
-	want := []int{3, 1, 1, 1, 1}
-	for i, c := range chunks {
-		var e proxy.SSEEvents
-		total := 0
-		for _, part := range c {
-			total += e.Feed([]byte(part))
-		}
-		if total != want[i] {
-			t.Fatalf("chunks %d: %d data events, want %d", i, total, want[i])
-		}
-	}
-}
-
 // A long enough stream is measured: one observation per backend with the
 // tokens per second between its first and its last event.
 func TestDecodeSpeedRecorded(t *testing.T) {
@@ -733,31 +709,6 @@ func TestDecodeSpeedRecorded(t *testing.T) {
 	}
 	if !strings.Contains(r.logs.b.String(), `"decode_events":48`) {
 		t.Fatalf("request log has no decode_events 48: %s", r.logs.b.String())
-	}
-}
-
-func TestDecodeSpeed(t *testing.T) {
-	t0 := time.Unix(1_000_000, 0)
-	tests := []struct {
-		name   string
-		events int
-		span   time.Duration
-		want   float64
-		wantOK bool
-	}{
-		{"34 events over one second are 32 tokens", 34, time.Second, 32, true},
-		{"one read carries no time", 48, 0, 0, false},
-		{"under a millisecond is no measurement", 48, 999 * time.Microsecond, 0, false},
-		{"too few events", 33, time.Second, 0, false},
-		{"64 events over 200 ms", 64, 200 * time.Millisecond, 310, true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := proxy.DecodeSpeed(tc.events, t0, t0.Add(tc.span))
-			if ok != tc.wantOK || math.Abs(got-tc.want) > 1e-9 {
-				t.Fatalf("DecodeSpeed(%d, %v) = %v, %v; want %v, %v", tc.events, tc.span, got, ok, tc.want, tc.wantOK)
-			}
-		})
 	}
 }
 

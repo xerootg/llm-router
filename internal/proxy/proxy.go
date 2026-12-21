@@ -49,21 +49,22 @@ var ttftBuckets = []float64{0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256}
 const (
 	// framingEvents is how many more events than tokens a llama-server stream
 	// carries: the chunk with the finish reason and the closing "[DONE]" of the
-	// OpenAI formats. The Anthropic format frames with about five, so its
-	// answers read up to 9 percent low at minDecodeTokens, and less when longer.
+	// OpenAI formats. The Anthropic format frames with about five, so three of
+	// its events count as tokens: its answers read up to 9 percent high at
+	// minDecodeTokens, and less when longer.
 	framingEvents = 2
 	// minDecodeTokens leaves short answers out: with few tokens, one event
 	// arriving late moves the speed by a large factor.
 	minDecodeTokens = 32
-	// minDecodeSpan leaves out a stream whose events all reached the proxy
-	// within one read: there is no time in it to measure.
+	// minDecodeSpan leaves out a stream whose events reached the proxy within
+	// less than a millisecond: there is no time in it to measure.
 	minDecodeSpan = time.Millisecond
 )
 
-// DecodeSpeed is the tokens per second of a stream of events data events whose
+// decodeSpeed is the tokens per second of a stream of events data events whose
 // first and last one reached the proxy at first and last. ok is false for a
 // stream too short to measure, or whose events came within minDecodeSpan.
-func DecodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool) {
+func decodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool) {
 	tokens := events - framingEvents
 	span := last.Sub(first)
 	if tokens < minDecodeTokens || span < minDecodeSpan {
@@ -259,12 +260,12 @@ func (p *Proxy) acquireError(w http.ResponseWriter, err error, dec balancer.Deci
 	return 499
 }
 
-// SSEEvents counts the "data:" lines of a server-sent events stream across the
+// sseEvents counts the "data:" lines of a server-sent events stream across the
 // boundaries of the chunks it arrives in. llama-server sends one per token. The
 // zero value starts at the first line of the stream. Lines end with a newline:
 // a stream that ends them with a bare carriage return (valid, and never sent
 // by llama-server) is not counted.
-type SSEEvents struct {
+type sseEvents struct {
 	// matched is how many bytes of dataPrefix the current line has matched so
 	// far: len(dataPrefix) once the line's first bytes ruled it out, or it was
 	// counted, and the rest of the line cannot count.
@@ -276,13 +277,15 @@ type SSEEvents struct {
 // id, retry, a comment) are framing.
 const dataPrefix = "data:"
 
-// Feed counts the data events in one chunk of the stream.
-func (s *SSEEvents) Feed(p []byte) int {
+// feed counts the data events in one chunk of the stream.
+func (s *sseEvents) feed(p []byte) int {
 	before := s.n
 	for len(p) > 0 {
 		if s.matched < len(dataPrefix) {
+			// The line's first bytes, which may have begun in an earlier chunk.
+			end := len(p)
 			k := 0
-			for k < len(p) && s.matched+k < len(dataPrefix) && p[k] == dataPrefix[s.matched+k] {
+			for k < end && s.matched+k < len(dataPrefix) && p[k] == dataPrefix[s.matched+k] {
 				k++
 			}
 			switch {
@@ -290,13 +293,13 @@ func (s *SSEEvents) Feed(p []byte) int {
 				s.n++
 				s.matched = len(dataPrefix)
 				p = p[k:]
-			case k == len(p):
+			case k == end:
 				// The chunk ends inside the word being matched.
 				s.matched += k
 			default:
 				s.matched = len(dataPrefix)
 			}
-			if k == len(p) {
+			if k == end {
 				break
 			}
 		}
@@ -405,7 +408,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	var ttftDone bool
 	// A successful event stream is measured for its decode speed: the time
 	// from its first data event to its last, and the events in between.
-	var events SSEEvents
+	var events sseEvents
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
 	for {
@@ -417,7 +420,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
 				rl.add("ttft_ms", ttft.Milliseconds())
 			}
-			if streamed && events.Feed(buf[:k]) > 0 {
+			if streamed && events.feed(buf[:k]) > 0 {
 				now := time.Now()
 				if firstEvent.IsZero() {
 					firstEvent = now
@@ -437,7 +440,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		}
 		if rerr == io.EOF {
 			if streamed {
-				if tokPerSec, ok := DecodeSpeed(events.n, firstEvent, lastEvent); ok {
+				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				}
