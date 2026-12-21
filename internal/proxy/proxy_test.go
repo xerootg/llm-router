@@ -39,8 +39,10 @@ type fakeLlama struct {
 	healthy atomic.Bool
 	// breakStream drops the connection after the first SSE event.
 	breakStream atomic.Bool
-	active      atomic.Int32
-	served      atomic.Int32
+	// failStatus, when non-zero, answers every chat request with that status.
+	failStatus atomic.Int32
+	active     atomic.Int32
+	served     atomic.Int32
 
 	mu       sync.Mutex
 	gate     chan struct{}
@@ -79,6 +81,10 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("X-Fake", f.name)
+		if st := int(f.failStatus.Load()); st != 0 {
+			http.Error(w, `{"error":"refused"}`, st)
+			return
+		}
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"backend":%q}`, f.name)
@@ -519,10 +525,6 @@ func TestTTFTRecorded(t *testing.T) {
 	}
 }
 
-// Long-prompt routing end to end: a big uncached prompt goes to the
-// fast_prefill backend even though it is the second choice, a small
-// continuation stays with the affinity backend, and the metrics and logs carry
-// the new reason and the time to first byte.
 func TestTTFTNotRecordedOnFailure(t *testing.T) {
 	// The backend refuses the connection: the router answers 502 itself, so no
 	// first byte was produced and the TTFT counters stay at zero.
@@ -547,13 +549,15 @@ func TestTTFTNotRecordedOnFailure(t *testing.T) {
 // responses count toward TTFT.
 func TestTTFTNotRecordedOnErrorStatus(t *testing.T) {
 	a := newFake(t, "a", 100000, 100000, 100000)
+	a.failStatus.Store(http.StatusInternalServerError)
 	r := newRig(t, "", a.srv.URL)
-	// A prompt far beyond the fake's slot context makes the backend answer 400.
-	resp := chat(context.Background(), t, r.url, userKey, false, strings.Repeat("w", 400_000))
+	// The backend answers 500 with a body: the router forwards it, and the
+	// body bytes must not count as a first token.
+	resp := chat(context.Background(), t, r.url, userKey, false, "hi")
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode < 400 {
-		t.Fatalf("status %d, want an error status", resp.StatusCode)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status %d, want the backend's 500", resp.StatusCode)
 	}
 	text := renderMetrics(t, r.reg)
 	for line := range strings.SplitSeq(text, "\n") {
@@ -563,6 +567,10 @@ func TestTTFTNotRecordedOnErrorStatus(t *testing.T) {
 	}
 }
 
+// Long-prompt routing end to end: a big uncached prompt goes to the
+// fast_prefill backend even though it is the second choice, a small
+// continuation stays with the affinity backend, and the metrics and logs carry
+// the new reason and the time to first byte.
 func TestLongPromptRouting(t *testing.T) {
 	slow := newFake(t, "slow", 100000, 100000, 100000)
 	fast := newFake(t, "fast", 100000, 100000, 100000)

@@ -54,11 +54,11 @@ func (c *affinityCache) put(key, backend string, prompt int, now time.Time) {
 	}
 	if e, ok := c.m[key]; ok {
 		ent := e.Value.(*affinityEntry)
-		if ent.backend == backend {
+		if ent.backend == backend && !now.After(ent.expires) {
 			// Parallel requests of one conversation release out of order; the
 			// largest prompt bounds what the backend's cache can hold, so a
 			// lower one must not shrink the estimate (it would overstate the
-			// next request's uncached work).
+			// next request's uncached work). An expired entry starts over.
 			prompt = max(ent.prompt, prompt)
 		}
 		ent.backend, ent.prompt, ent.expires = backend, prompt, now.Add(c.ttl)
