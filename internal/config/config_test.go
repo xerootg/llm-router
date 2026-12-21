@@ -108,19 +108,19 @@ func TestExampleConfigParses(t *testing.T) {
 	}
 }
 
-func TestMaxDecodersConfig(t *testing.T) {
+func TestMaxBusySlotsConfig(t *testing.T) {
 	c, err := Parse([]byte(`backends:
-  - {name: a, url: 'http://x.example', max_decoders: 2}
+  - {name: a, url: 'http://x.example', max_busy_slots: 2}
   - {name: b, url: 'http://y.example'}
 `), env(nil), os.ReadFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Backends[0].MaxDecoders != 2 || c.Backends[1].MaxDecoders != 0 {
-		t.Fatalf("max_decoders: %d %d, want 2 0", c.Backends[0].MaxDecoders, c.Backends[1].MaxDecoders)
+	if c.Backends[0].MaxBusySlots != 2 || c.Backends[1].MaxBusySlots != 0 {
+		t.Fatalf("max_busy_slots: %d %d, want 2 0", c.Backends[0].MaxBusySlots, c.Backends[1].MaxBusySlots)
 	}
-	if _, err := Parse([]byte("backends: [{name: a, url: 'http://x.example', max_decoders: -1}]"), env(nil), os.ReadFile); err == nil {
-		t.Fatal("a negative max_decoders was accepted")
+	if _, err := Parse([]byte("backends: [{name: a, url: 'http://x.example', max_busy_slots: -1}]"), env(nil), os.ReadFile); err == nil {
+		t.Fatal("a negative max_busy_slots was accepted")
 	}
 }
 

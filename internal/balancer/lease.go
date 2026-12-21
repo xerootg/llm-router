@@ -93,6 +93,10 @@ func capacityReason(views []View, target string, minFree int) string {
 			continue
 		}
 		others++
+		if v.MaxBusySlots > 0 && v.BusySlots >= v.MaxBusySlots {
+			// At its cap a backend takes no new conversation while another one has room.
+			continue
+		}
 		free += max(len(v.Free)-v.Reserve, 0)
 	}
 	if others == 0 {

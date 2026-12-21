@@ -615,15 +615,15 @@ backends:
 	}
 }
 
-// max_decoders: a backend with that many slots busy takes no new conversation
+// max_busy_slots: a backend with that many slots busy takes no new conversation
 // while another backend has room; one slot busy on the snapshot and one
 // request the snapshot cannot show yet both count.
-func TestMaxDecodersSpills(t *testing.T) {
+func TestMaxBusySlotsSpills(t *testing.T) {
 	b, now := newTestBalancer(t, `
 backends:
   - name: a
     url: http://backend-a.example:8080
-    max_decoders: 2
+    max_busy_slots: 2
     capacity: {observe_timeout: 30s, stale_after: 10s}
   - name: b
     url: http://backend-b.example:8080
@@ -652,4 +652,71 @@ backends:
 	}
 	second.Release(false)
 	first.Release(false)
+}
+
+// Without a slots snapshot the router's own in-flight requests are the busy
+// count: a cap of two sends the third request to the next backend.
+func TestMaxBusySlotsWithoutSnapshot(t *testing.T) {
+	b, _ := newTestBalancer(t, `
+backends:
+  - name: a
+    url: http://backend-a.example:8080
+    max_busy_slots: 2
+    capacity: {disable_poll: true, fallback_slots: 4, fallback_slot_ctx: 1000}
+  - name: b
+    url: http://backend-b.example:8080
+    capacity: {disable_poll: true, fallback_slots: 4, fallback_slot_ctx: 1000}
+`)
+	ask := Ask{PromptTokens: 10, NeedTokens: 10}
+	for i := range 2 {
+		l := acquire(t, b, ask)
+		if l.Backend != "a" {
+			t.Fatalf("request %d: %s/%s, want a", i+1, l.Backend, l.Reason)
+		}
+	}
+	third := acquire(t, b, ask)
+	if third.Backend != "b" || third.Reason != ReasonSpill {
+		t.Fatalf("third: %s/%s, want b/spill", third.Backend, third.Reason)
+	}
+}
+
+// A request the snapshot already shows as a busy slot is not counted twice:
+// with a cap of three the third request still lands on the backend after two
+// grants that the snapshot shows, and the fourth does not.
+func TestMaxBusySlotsSeenLeasesCountedOnce(t *testing.T) {
+	b, now := newTestBalancer(t, `
+backends:
+  - name: a
+    url: http://backend-a.example:8080
+    max_busy_slots: 3
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+  - name: b
+    url: http://backend-b.example:8080
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+`)
+	// the snapshot shows every grant so far as a processing slot of a
+	show := func(busy int) {
+		s := &snapshot{sentAt: *now, gotAt: *now}
+		for i := range 4 {
+			s.slots = append(s.slots, slotInfo{ID: i, NCtx: 1000, IsProcessing: i < busy})
+		}
+		b.mu.Lock()
+		b.backends[0].observe(s)
+		b.backends[1].observe(&snapshot{sentAt: *now, gotAt: *now, slots: []slotInfo{{ID: 0, NCtx: 1000}}})
+		b.mu.Unlock()
+	}
+	ask := Ask{PromptTokens: 10, NeedTokens: 10}
+	show(0)
+	for i := range 3 {
+		l := acquire(t, b, ask)
+		if l.Backend != "a" {
+			t.Fatalf("request %d: %s/%s, want a: a seen lease was counted twice", i+1, l.Backend, l.Reason)
+		}
+		*now = now.Add(time.Second)
+		show(i + 1)
+	}
+	fourth := acquire(t, b, ask)
+	if fourth.Backend != "b" || fourth.Reason != ReasonSpill {
+		t.Fatalf("fourth: %s/%s, want b/spill with three busy", fourth.Backend, fourth.Reason)
+	}
 }

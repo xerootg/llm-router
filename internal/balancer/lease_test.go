@@ -114,6 +114,13 @@ func TestMaintCapacityReason(t *testing.T) {
 			want:    "",
 		},
 		{
+			name:    "a backend at its max_busy_slots holds nothing free for new conversations",
+			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true, Free: []int{1, 2, 3}, BusySlots: 2, MaxBusySlots: 2}},
+			target:  "a",
+			minFree: 1,
+			want:    "fewer than maintenance.min_free_slots",
+		},
+		{
 			name:    "zero minimum only needs a healthy other",
 			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true}},
 			target:  "a",
