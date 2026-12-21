@@ -32,6 +32,9 @@ var version = "dev"
 const sourceURL = "https://github.com/xerootg/llm-router"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "lease" {
+		os.Exit(runLease(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
+	}
 	cfgPath := flag.String("config", "/etc/llm-router/config.yaml", "path to the YAML config")
 	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
 	check := flag.Bool("check", false, "validate the config and exit")
@@ -126,6 +129,7 @@ func run(stop context.Context, pl, al net.Listener, cfg *config.Config, clients 
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	addLeaseHandlers(admin, bal)
 
 	proxySrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -136,7 +140,7 @@ func run(stop context.Context, pl, al net.Listener, cfg *config.Config, clients 
 	}
 	adminSrv := &http.Server{
 		Addr:              cfg.AdminListen,
-		Handler:           admin,
+		Handler:           adminAuth(admin, cfg.AdminKeyHash),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

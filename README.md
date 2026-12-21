@@ -28,6 +28,10 @@ size and quality and sends each request to the best backend that can take it **n
   one. Small continuations keep their cache affinity.
 - **Queue instead of errors.** When nothing has room, the request waits (bounded, priority first, then
   FIFO, up to an hour by default) and is placed as soon as a slot frees.
+- **Maintenance leases.** Take a backend out of the pool on purpose (`llm-router lease take`): it
+  drains instead of dying — no new requests, in-flight ones finish, and it returns only after the
+  lease ends and a health check passes. Capacity is checked first, leases survive restarts, and
+  their state is in `/status`, metrics and a small CLI. See the section below.
 - **Streaming proxy.** SSE answers are passed through unbuffered and flushed per read; a client that
   disconnects cancels the upstream request, which makes `llama-server` stop generating. Long timeouts
   (2 h idle by default).
@@ -123,9 +127,18 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, in-flight, queue, affinity entries |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, in-flight, maintenance lease, queue, affinity entries |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
+| `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |
+| `POST /lease/release` | release it: `{"backend","holder"}` |
+| `POST /lease/wait` | wait for drained: `{"backend","timeout"}` |
+| `GET /lease/list` | every live lease |
+
+With `admin_key_env` set, `/metrics`, `/status` and `/lease/*` need that bearer
+key (`/healthz` and `/readyz` stay open for probes). Without one, the lease
+API refuses every request — it changes routing and must not be open by
+accident.
 
 Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_router_backend_slots`,
 `llm_router_backend_inflight`, `llm_router_backend_capacity_mode`, `llm_router_queue_depth`,
@@ -134,10 +147,42 @@ Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_r
 `llm_router_responses_total{backend,code}`, `llm_router_upstream_errors_total{backend,kind}`,
 `llm_router_connect_retries_total`, `llm_router_health_transitions_total`,
 `llm_router_ttft_seconds` (histogram by backend; time to the first response byte — the time to first
-token on llama-server, queue wait included).
+token on llama-server, queue wait included), and the maintenance lease gauges
+`llm_router_lease_active{backend,holder}`, `llm_router_lease_expiry_timestamp{backend,holder}`
+and `llm_router_lease_state{backend,holder,state}`.
 
 Logs are JSON lines on stdout, one per request, with the client name, estimate, backend, routing reason,
 queue time, time to first byte, status, bytes and duration.
+
+## Maintenance leases
+
+Agents take an inference box out for upgrades or tests without cutting off
+running requests: the router stops sending a leased backend new requests
+(cache-affinity hits included — they move elsewhere), lets in-flight ones
+finish, and returns the backend only after the lease ends **and** a health
+check passes. The `llm-router lease` subcommand drives it:
+
+```sh
+export LLM_ROUTER_ADMIN_KEY=...
+llm-router lease take -addr http://127.0.0.1:9090 -backend large \
+  -holder upgrade-agent -reason "llama-server upgrade" -ttl 30m -wait 2m
+# states: draining (in-flight finishing) -> drained (safe to reconfigure)
+# ... do the work, restart the backend ...
+llm-router lease release -addr http://127.0.0.1:9090 -backend large -holder upgrade-agent
+llm-router lease list   -addr http://127.0.0.1:9090
+llm-router lease wait   -addr http://127.0.0.1:9090 -backend large -timeout 2m
+```
+
+A `take` is refused with `409` and a plain reason when the backends that
+remain cannot carry the traffic (no other healthy backend, or fewer free
+non-reserved slots between them than `maintenance.min_free_slots`); `force`
+overrides and is logged. Every lease has a holder, a reason and a ttl (capped
+by `maintenance.max_ttl`); the same holder may take again to extend it. An
+expired or released backend reports `returning` until its health check
+passes. Leases persist to `maintenance.path` (a small JSON file, written
+atomically; pick a path on a volume that outlives the process) and survive a
+router restart; an empty path keeps them in memory only. See
+[`docs/leases.md`](docs/leases.md) for the agent-facing guide.
 
 ## Deployment notes
 
