@@ -25,6 +25,10 @@ var (
 	ErrQueueTimeout = errors.New("timed out waiting for a free backend slot")
 )
 
+// queueWaitBuckets cover a short wait for a finishing stream and a long one
+// behind a deep-context prompt.
+var queueWaitBuckets = []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600}
+
 // Ask describes a request to Acquire.
 type Ask struct {
 	PromptTokens    int
@@ -95,6 +99,7 @@ type Balancer struct {
 	mRouted      *metrics.Vec
 	mRejected    *metrics.Vec
 	mQueueWait   *metrics.Vec
+	mWaitSeconds *metrics.Histogram
 	mQueued      *metrics.Vec
 	mTransitions *metrics.Vec
 	mPollErrors  *metrics.Vec
@@ -134,6 +139,8 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 	b.mRejected = reg.Counter("llm_router_rejected_total", "Requests refused by the router, by reason.", "reason")
 	b.mQueued = reg.Counter("llm_router_queued_total", "Requests that had to wait in the queue, by queue reason.", "reason")
 	b.mQueueWait = reg.Counter("llm_router_queue_wait_seconds_total", "Total time requests spent in the queue.")
+	b.mWaitSeconds = reg.Histogram("llm_router_queue_wait_seconds",
+		"Time a request waited in the queue for a slot, by queue reason. Requests that never queued are not counted.", queueWaitBuckets, "reason")
 	b.mTransitions = reg.Counter("llm_router_health_transitions_total", "Backend health state changes.", "backend", "state")
 	b.mPollErrors = reg.Counter("llm_router_slots_poll_errors_total", "Failed /slots polls.", "backend")
 	b.mCheckErrors = reg.Counter("llm_router_health_check_failures_total", "Failed health checks.", "backend")
@@ -452,6 +459,7 @@ func (b *Balancer) Acquire(ctx context.Context, a Ask) (*Lease, Decision, error)
 	case g := <-w.done:
 		g.lease.Queued = b.now().Sub(w.enq)
 		b.mQueueWait.Add(g.lease.Queued.Seconds())
+		b.mWaitSeconds.Observe(g.lease.Queued.Seconds(), d.Reason)
 		return g.lease, g.dec, nil
 	case <-ctx.Done():
 		err = ctx.Err()
@@ -461,7 +469,9 @@ func (b *Balancer) Acquire(ctx context.Context, a Ask) (*Lease, Decision, error)
 	b.mu.Lock()
 	removed := b.removeLocked(w)
 	b.mu.Unlock()
-	b.mQueueWait.Add(b.now().Sub(w.enq).Seconds())
+	waited := b.now().Sub(w.enq)
+	b.mQueueWait.Add(waited.Seconds())
+	b.mWaitSeconds.Observe(waited.Seconds(), d.Reason)
 	if !removed {
 		// Granted while we gave up: hand the slot back.
 		g := <-w.done
