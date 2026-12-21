@@ -38,9 +38,12 @@ type Proxy struct {
 	mResponses *metrics.Vec
 	mUpstream  *metrics.Vec
 	mRetries   *metrics.Vec
-	mTtftSum   *metrics.Vec
-	mTtftCount *metrics.Vec
+	mTtft      *metrics.Histogram
 }
+
+// ttftBuckets cover the range from a warm cache hit to a deep-context prefill
+// on a slow backend.
+var ttftBuckets = []float64{0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256}
 
 // New builds the proxy. clients maps hex SHA-256 of API keys to clients.
 func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.Client, log *slog.Logger, reg *metrics.Registry) *Proxy {
@@ -68,8 +71,8 @@ func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.C
 		mResponses: reg.Counter("llm_router_responses_total", "Responses by backend and status code.", "backend", "code"),
 		mUpstream:  reg.Counter("llm_router_upstream_errors_total", "Upstream failures by kind (connect, request, stream, idle_timeout).", "backend", "kind"),
 		mRetries:   reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
-		mTtftSum:   reg.Counter("llm_router_ttft_seconds_sum", "Sum of request-to-first-byte latency for responses that began with a successful status, by backend.", "backend"),
-		mTtftCount: reg.Counter("llm_router_ttft_seconds_count", "Responses that produced a first byte with a successful status, by backend.", "backend"),
+		mTtft: reg.Histogram("llm_router_ttft_seconds",
+			"Time from request arrival to the first response body byte, for responses that began with a successful status, by backend. llama-server sends no body before the first token (streams) or the whole answer (non-streaming), so this is the time to first token, queue wait included.", ttftBuckets, "backend"),
 	}
 }
 
@@ -323,8 +326,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		if k > 0 {
 			if !ttftDone && resp.StatusCode < 400 {
 				ttftDone = true
-				p.mTtftSum.Add(time.Since(start).Seconds(), lease.Backend)
-				p.mTtftCount.Inc(lease.Backend)
+				ttft := time.Since(start)
+				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
+				rl.add("ttft_ms", ttft.Milliseconds())
 			}
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {

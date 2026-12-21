@@ -19,6 +19,9 @@ type affinityCache struct {
 type affinityEntry struct {
 	key     string
 	backend string
+	// prompt is the prompt estimate of the request that last used the entry,
+	// so the next request's uncached work can be estimated as its growth.
+	prompt  int
 	expires time.Time
 }
 
@@ -26,34 +29,36 @@ func newAffinityCache(ttl time.Duration, maxEntries int) *affinityCache {
 	return &affinityCache{ttl: ttl, max: maxEntries, ll: list.New(), m: map[string]*list.Element{}}
 }
 
-func (c *affinityCache) get(key string, now time.Time) string {
+// lookup returns the entry's backend and its last prompt estimate (0 without
+// a live entry).
+func (c *affinityCache) lookup(key string, now time.Time) (string, int) {
 	if key == "" {
-		return ""
+		return "", 0
 	}
 	e, ok := c.m[key]
 	if !ok {
-		return ""
+		return "", 0
 	}
 	ent := e.Value.(*affinityEntry)
 	if now.After(ent.expires) {
 		c.ll.Remove(e)
 		delete(c.m, key)
-		return ""
+		return "", 0
 	}
-	return ent.backend
+	return ent.backend, ent.prompt
 }
 
-func (c *affinityCache) put(key, backend string, now time.Time) {
+func (c *affinityCache) put(key, backend string, prompt int, now time.Time) {
 	if key == "" || c.max <= 0 {
 		return
 	}
 	if e, ok := c.m[key]; ok {
 		ent := e.Value.(*affinityEntry)
-		ent.backend, ent.expires = backend, now.Add(c.ttl)
+		ent.backend, ent.prompt, ent.expires = backend, prompt, now.Add(c.ttl)
 		c.ll.MoveToFront(e)
 		return
 	}
-	c.m[key] = c.ll.PushFront(&affinityEntry{key: key, backend: backend, expires: now.Add(c.ttl)})
+	c.m[key] = c.ll.PushFront(&affinityEntry{key: key, backend: backend, prompt: prompt, expires: now.Add(c.ttl)})
 	for c.ll.Len() > c.max {
 		old := c.ll.Back()
 		c.ll.Remove(old)

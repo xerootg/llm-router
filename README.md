@@ -21,6 +21,11 @@ size and quality and sends each request to the best backend that can take it **n
   with a server-side slot reserve so a slot is free for them (`reserve_slots`).
 - **Prompt-cache affinity.** A conversation (same client, model, system prompt and first message) goes
   back to the backend that served it last if that backend has room, so its KV cache is reused.
+- **Long-prompt routing.** When a request's estimated uncached prompt work (the whole prompt with no
+  affinity entry, else the growth since the conversation's last request) reaches `long_prompt.tokens`,
+  it prefers a backend flagged `fast_prefill` while that one has a fitting free slot — even against
+  affinity, because a big prompt read at a slow backend costs more than re-reading it once at the fast
+  one. Small continuations keep their cache affinity.
 - **Queue instead of errors.** When nothing has room, the request waits (bounded, priority first, then
   FIFO, up to an hour by default) and is placed as soon as a slot frees.
 - **Streaming proxy.** SSE answers are passed through unbuffered and flushed per read; a client that
@@ -99,15 +104,17 @@ Adding a machine is one more entry under `backends`.
    example `GET /v1/models`) goes to the most preferred healthy backend.
 2. Prompt estimate > largest slot of every backend x `reject_slack`: `413`.
 3. Priority key: the first healthy backend whose largest slot holds the prompt.
-4. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
+4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
+   (`long_prompt`), affinity included.
+5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
    and the router's own `max_inflight` (if set) is not reached. Affinity backend first if it fits
    (with `allow_downgrade: false` only if it is not worse than the best fit), then the first fitting
    backend in order.
-5. Nothing fits: wait in the queue; `503` with `Retry-After` when the queue is full or the wait times
+6. Nothing fits: wait in the queue; `503` with `Retry-After` when the queue is full or the wait times
    out.
 
 Every response carries `X-LLM-Router-Backend` and `X-LLM-Router-Reason` (`preferred`, `spill`,
-`failover`, `priority`, `affinity`, `passthrough`) unless `response_headers: false`.
+`failover`, `priority`, `affinity`, `long_prompt`, `passthrough`) unless `response_headers: false`.
 
 ## Admin port
 
@@ -125,10 +132,12 @@ Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_r
 `llm_router_routed_total{backend,reason}`, `llm_router_queued_total{reason}`,
 `llm_router_rejected_total{reason}`, `llm_router_queue_wait_seconds_total`,
 `llm_router_responses_total{backend,code}`, `llm_router_upstream_errors_total{backend,kind}`,
-`llm_router_connect_retries_total`, `llm_router_health_transitions_total`.
+`llm_router_connect_retries_total`, `llm_router_health_transitions_total`,
+`llm_router_ttft_seconds` (histogram by backend; time to the first response byte — the time to first
+token on llama-server, queue wait included).
 
 Logs are JSON lines on stdout, one per request, with the client name, estimate, backend, routing reason,
-queue time, status, bytes and duration.
+queue time, time to first byte, status, bytes and duration.
 
 ## Deployment notes
 

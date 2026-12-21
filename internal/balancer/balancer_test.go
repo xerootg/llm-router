@@ -465,3 +465,65 @@ func TestContextGauges(t *testing.T) {
 		t.Fatalf("stale gauges %v", got)
 	}
 }
+
+// The uncached prompt estimate is the whole prompt for a new conversation and
+// the growth since the last request for an existing one; a served request
+// records its prompt size with the affinity entry.
+func TestUncachedPromptEstimate(t *testing.T) {
+	b, _ := newTestBalancer(t, `
+long_prompt: {tokens: 16000}
+backends:
+  - name: slow
+    url: http://backend-a.example:8080
+    reserve_slots: 1
+    capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
+  - name: fast
+    url: http://backend-b.example:8080
+    reserve_slots: 1
+    fast_prefill: true
+    capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
+`)
+	ask := func(prompt int) Ask {
+		return Ask{PromptTokens: prompt, NeedTokens: prompt, ConversationKey: "conv"}
+	}
+	uncached := func(a Ask) int {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.request(a, b.now()).UncachedTokens
+	}
+	if got := uncached(ask(100_000)); got != 100_000 {
+		t.Fatalf("new conversation: uncached %d, want 100000", got)
+	}
+	// First request is routed to the fast backend by the long-prompt rule.
+	l := acquire(t, b, ask(100_000))
+	if l.Backend != "fast" || l.Reason != ReasonLongPrompt {
+		t.Fatalf("first request: %s/%s, want fast/long_prompt", l.Backend, l.Reason)
+	}
+	l.Release(true)
+	if got := uncached(ask(110_000)); got != 10_000 {
+		t.Fatalf("continuation: uncached %d, want 10000", got)
+	}
+	// A small continuation stays with the cache (affinity, not long_prompt).
+	l = acquire(t, b, ask(110_000))
+	if l.Backend != "fast" || l.Reason != ReasonAffinity {
+		t.Fatalf("continuation: %s/%s, want fast/affinity", l.Backend, l.Reason)
+	}
+	l.Release(true)
+	// A big jump moves the conversation back to the fast backend.
+	l = acquire(t, b, ask(200_000))
+	if l.Reason != ReasonLongPrompt {
+		t.Fatalf("big growth: %s/%s, want fast/long_prompt", l.Backend, l.Reason)
+	}
+	// A failed response does not update the entry: it stays at the last served
+	// prompt (110000), so the estimate is the growth from there.
+	l.Release(false)
+	if got := uncached(ask(210_000)); got != 100_000 {
+		t.Fatalf("after failed response: uncached %d, want 100000", got)
+	}
+	// A shrinking prompt never estimates negative uncached work.
+	l = acquire(t, b, ask(50_000))
+	l.Release(true)
+	if got := uncached(ask(60_000)); got != 10_000 {
+		t.Fatalf("after shrink: uncached %d, want 10000", got)
+	}
+}

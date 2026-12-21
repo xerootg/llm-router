@@ -27,6 +27,7 @@ func (a Action) String() string {
 const (
 	ReasonPriority    = "priority"      // priority client, most preferred healthy backend
 	ReasonAffinity    = "affinity"      // same conversation prefix as an earlier request
+	ReasonLongPrompt  = "long_prompt"   // large uncached prompt, fast-prefill backend preferred
 	ReasonPreferred   = "preferred"     // the first configured backend had room
 	ReasonSpill       = "spill"         // a more preferred healthy backend was full
 	ReasonFailover    = "failover"      // every more preferred backend is down
@@ -51,6 +52,9 @@ type View struct {
 	MaxCtx int
 	// AtCap is true when the router's own max_inflight for the backend is reached.
 	AtCap bool
+	// FastPrefill marks a backend that prefills much faster than the others
+	// (fast storage, higher prompt throughput).
+	FastPrefill bool
 }
 
 // Request is what the decision needs to know about one request.
@@ -62,6 +66,10 @@ type Request struct {
 	Priority   bool
 	// Affinity is the backend that last served this conversation ("" if none).
 	Affinity string
+	// UncachedTokens is the estimated prompt work that the affinity backend's
+	// cache does not cover: the whole prompt with no affinity entry, else the
+	// growth since the conversation's last request.
+	UncachedTokens int
 	// Exclude lists backends that already refused this request's connection.
 	Exclude map[string]bool
 }
@@ -81,6 +89,10 @@ type Policy struct {
 	RejectSlack float64
 	// AllowDowngrade lets affinity pick a less preferred backend.
 	AllowDowngrade bool
+	// LongPromptTokens is the uncached prompt size at which a request prefers a
+	// fast-prefill backend that has a free slot, even against affinity. 0 or a
+	// size no backend is flagged for disables the rule.
+	LongPromptTokens int
 }
 
 // Decide picks a backend for r. Views are in preference order. It is a pure
@@ -141,6 +153,19 @@ func Decide(views []View, r Request, p Policy) Decision {
 			}
 		}
 		return Decision{Action: Queue, Index: -1, Reason: ReasonPriorityFit}
+	}
+
+	// A large uncached prompt is worth reading at the fast backend's prefill
+	// speed: prefer it while it has a fitting free slot, even when the
+	// conversation's cache sits elsewhere (the move re-reads the prompt once and
+	// then its cache is there). A request with little or no cached prefix keeps
+	// the normal order, and so does everything when the fast backend is full.
+	if p.LongPromptTokens > 0 && r.UncachedTokens >= p.LongPromptTokens {
+		for i, v := range views {
+			if v.FastPrefill && usable(v) && fits(v, need) {
+				return route(i, ReasonLongPrompt)
+			}
+		}
 	}
 
 	first := -1

@@ -62,7 +62,7 @@ func (b *backend) slotsFresh(now time.Time) bool {
 
 // view computes what Decide sees. Caller holds the balancer lock.
 func (b *backend) view(now time.Time) View {
-	v := View{Name: b.cfg.Name, Healthy: b.hyst.Healthy, Reserve: b.cfg.ReserveSlots}
+	v := View{Name: b.cfg.Name, Healthy: b.hyst.Healthy, Reserve: b.cfg.ReserveSlots, FastPrefill: b.cfg.FastPrefill}
 	c := b.cfg.Capacity
 	if c.MaxInflight > 0 && len(b.leases) >= c.MaxInflight {
 		v.AtCap = true

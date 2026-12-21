@@ -107,3 +107,29 @@ func TestExampleConfigParses(t *testing.T) {
 		t.Fatal("example should show several backends")
 	}
 }
+
+func TestLongPromptConfig(t *testing.T) {
+	c, err := Parse([]byte(`backends:
+  - {name: a, url: 'http://x.example', fast_prefill: true}
+  - {name: b, url: 'http://y.example'}
+`), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LongPrompt.Tokens != 16000 {
+		t.Fatalf("default tokens %d, want 16000", c.LongPrompt.Tokens)
+	}
+	if !c.Backends[0].FastPrefill || c.Backends[1].FastPrefill {
+		t.Fatalf("fast_prefill flags: %v %v", c.Backends[0].FastPrefill, c.Backends[1].FastPrefill)
+	}
+	c, err = Parse([]byte("long_prompt: {tokens: 4096}\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LongPrompt.Tokens != 4096 {
+		t.Fatalf("tokens %d, want 4096", c.LongPrompt.Tokens)
+	}
+	if _, err := Parse([]byte("long_prompt: {tokens: -1}\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile); err == nil {
+		t.Fatal("negative tokens must fail")
+	}
+}

@@ -29,6 +29,16 @@ affinity:
   max_entries: 10000
   allow_downgrade: true     # keep a conversation on a less preferred backend that holds its cache
 
+# Long-prompt routing: a request whose estimated UNCACHED prompt work (the whole
+# prompt with no cache-affinity entry, else its growth since the conversation's
+# last request) reaches long_prompt.tokens prefers a backend marked
+# fast_prefill while that one has a fitting free slot (reason long_prompt) —
+# even against affinity, since moving the conversation re-reads its prompt once
+# at the fast backend and its cache is there afterwards. Small continuations
+# keep their cache affinity. No fast_prefill flag anywhere: no effect.
+long_prompt:
+  tokens: 16000
+
 timeouts:
   connect: 5s
   idle: 2h                  # no bytes from the backend for this long cancels the request
@@ -58,6 +68,7 @@ backends:
   - name: large              # example: the higher-quality model, preferred
     url: http://backend-a.example:8080
     reserve_slots: 1         # slots kept free for priority clients
+    fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt)
     health:
       path: /health
       interval: 10s

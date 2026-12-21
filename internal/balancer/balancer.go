@@ -49,6 +49,7 @@ type Lease struct {
 	be       *backend
 	start    time.Time
 	need     int
+	prompt   int
 	convKey  string
 	once     sync.Once
 	tracked  bool
@@ -112,8 +113,9 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 		}},
 		now: time.Now,
 		policy: Policy{
-			RejectSlack:    cfg.Estimate.RejectSlack,
-			AllowDowngrade: *cfg.Affinity.AllowDowngrade,
+			RejectSlack:      cfg.Estimate.RejectSlack,
+			AllowDowngrade:   *cfg.Affinity.AllowDowngrade,
+			LongPromptTokens: cfg.LongPrompt.Tokens,
 		},
 		aff: newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
 	}
@@ -344,14 +346,25 @@ func (b *Balancer) views(now time.Time) []View {
 	return vs
 }
 
+// request builds the decision's view of the ask. The uncached prompt estimate
+// is the whole prompt without an affinity entry, else its growth since the
+// conversation's last request (the part the affinity backend's cache does not
+// already cover).
 func (b *Balancer) request(a Ask, now time.Time) Request {
-	return Request{
+	be, last := b.aff.lookup(a.ConversationKey, now)
+	r := Request{
 		PromptTokens: a.PromptTokens,
 		NeedTokens:   a.NeedTokens,
 		Priority:     a.Priority,
-		Affinity:     b.aff.get(a.ConversationKey, now),
+		Affinity:     be,
 		Exclude:      a.Exclude,
 	}
+	if last > 0 {
+		r.UncachedTokens = max(a.PromptTokens-last, 0)
+	} else {
+		r.UncachedTokens = a.PromptTokens
+	}
+	return r
 }
 
 func (b *Balancer) passthroughLocked(a Ask) Decision {
@@ -387,6 +400,7 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		be:       be,
 		start:    now,
 		need:     max(a.NeedTokens, a.PromptTokens),
+		prompt:   a.PromptTokens,
 		convKey:  a.ConversationKey,
 		tracked:  !a.Passthrough,
 		priority: a.Priority,
@@ -511,7 +525,7 @@ func (b *Balancer) release(l *Lease, served bool) {
 		l.be.forget(l)
 	}
 	if served && l.convKey != "" {
-		b.aff.put(l.convKey, l.Backend, b.now())
+		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
 	}
 	b.dispatchLocked()
 	b.mu.Unlock()

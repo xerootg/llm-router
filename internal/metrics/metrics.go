@@ -20,6 +20,7 @@ type kind int
 const (
 	counter kind = iota
 	gauge
+	histogram
 )
 
 type family struct {
@@ -28,7 +29,18 @@ type family struct {
 	labels     []string
 	mu         sync.Mutex
 	values     map[string]float64 // key: joined label values
-	collect    func(emit func(value float64, labelValues ...string))
+	// hists holds the per-series histogram state (kind histogram only).
+	hists   map[string]*histValue
+	buckets []float64
+	collect func(emit func(value float64, labelValues ...string))
+}
+
+// histValue counts observations per bucket (absolute, not cumulative); the
+// last bucket is implicit +Inf and not stored.
+type histValue struct {
+	counts []uint64
+	sum    float64
+	count  uint64
 }
 
 // Registry holds metric families in registration order.
@@ -64,6 +76,46 @@ func (r *Registry) Gauge(name, help string, labels ...string) *Vec {
 // GaugeFunc registers a gauge family whose values are produced at scrape time.
 func (r *Registry) GaugeFunc(name, help string, labels []string, collect func(emit func(value float64, labelValues ...string))) {
 	r.add(&family{name: name, help: help, kind: gauge, labels: labels, collect: collect})
+}
+
+// Histogram registers a histogram family with the given upper bounds, which
+// must be positive and strictly increasing. An implicit +Inf bucket closes the
+// series; Write renders _bucket, _sum and _count.
+func (r *Registry) Histogram(name, help string, buckets []float64, labels ...string) *Histogram {
+	for i, b := range buckets {
+		if i > 0 && b <= buckets[i-1] || b <= 0 {
+			panic(fmt.Sprintf("metric %s: bucket bounds must be positive and strictly increasing", name))
+		}
+	}
+	f := r.add(&family{name: name, help: help, kind: histogram, labels: labels, buckets: append([]float64(nil), buckets...)})
+	f.hists = map[string]*histValue{}
+	return &Histogram{f: f}
+}
+
+// Histogram is a histogram family.
+type Histogram struct{ f *family }
+
+// Observe records one value.
+func (h *Histogram) Observe(v float64, labelValues ...string) {
+	h.check(labelValues)
+	k := strings.Join(labelValues, sep)
+	h.f.mu.Lock()
+	hv := h.f.hists[k]
+	if hv == nil {
+		hv = &histValue{counts: make([]uint64, len(h.f.buckets))}
+		h.f.hists[k] = hv
+	}
+	// The smallest bucket whose bound is >= v; past the last bucket = +Inf.
+	hv.counts[min(sort.SearchFloat64s(h.f.buckets, v), len(h.f.buckets)-1)]++
+	hv.sum += v
+	hv.count++
+	h.f.mu.Unlock()
+}
+
+func (h *Histogram) check(lv []string) {
+	if len(lv) != len(h.f.labels) {
+		panic(fmt.Sprintf("metric %s: got %d label values, want %d", h.f.name, len(lv), len(h.f.labels)))
+	}
 }
 
 const sep = "\xff"
@@ -113,6 +165,8 @@ func (r *Registry) Write(w io.Writer) error {
 		typ := "counter"
 		if f.kind == gauge {
 			typ = "gauge"
+		} else if f.kind == histogram {
+			typ = "histogram"
 		}
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", f.name, f.help, f.name, typ)
 		type series struct {
@@ -138,25 +192,62 @@ func (r *Registry) Write(w io.Writer) error {
 			f.mu.Unlock()
 			sort.Slice(ss, func(i, j int) bool { return strings.Join(ss[i].lv, sep) < strings.Join(ss[j].lv, sep) })
 		}
-		for _, s := range ss {
-			b.WriteString(f.name)
-			if len(f.labels) > 0 {
-				b.WriteByte('{')
-				for i, l := range f.labels {
-					if i > 0 {
-						b.WriteByte(',')
-					}
-					fmt.Fprintf(&b, "%s=\"%s\"", l, labelEscaper.Replace(s.lv[i]))
-				}
-				b.WriteByte('}')
+		if f.kind == histogram {
+			f.mu.Lock()
+			keys := make([]string, 0, len(f.hists))
+			for k := range f.hists {
+				keys = append(keys, k)
 			}
-			b.WriteByte(' ')
-			b.WriteString(formatFloat(s.v))
-			b.WriteByte('\n')
+			sort.Strings(keys)
+			for _, k := range keys {
+				hv := f.hists[k]
+				var lv []string
+				if len(f.labels) > 0 {
+					lv = strings.Split(k, sep)
+				}
+				cum := uint64(0)
+				for i, bucket := range f.buckets {
+					cum += hv.counts[i]
+					writeMetric(&b, f.name+"_bucket", f.labels, lv, float64(cum), "le", formatFloat(bucket))
+				}
+				writeMetric(&b, f.name+"_bucket", f.labels, lv, float64(hv.count), "le", "+Inf")
+				writeMetric(&b, f.name+"_sum", f.labels, lv, hv.sum)
+				writeMetric(&b, f.name+"_count", f.labels, lv, float64(hv.count))
+			}
+			f.mu.Unlock()
+			continue
+		}
+		for _, s := range ss {
+			writeMetric(&b, f.name, f.labels, s.lv, s.v)
 		}
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// writeMetric renders one line; extra pairs are appended as additional labels
+// (used for the "le" bucket label).
+func writeMetric(b *strings.Builder, name string, labels, lv []string, v float64, extraName ...string) {
+	b.WriteString(name)
+	if len(labels)+len(extraName) > 0 {
+		b.WriteByte('{')
+		for i := 0; i < len(labels); i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(b, "%s=\"%s\"", labels[i], labelEscaper.Replace(lv[i]))
+		}
+		for i := 0; i < len(extraName); i += 2 {
+			if len(labels) > 0 || i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(b, "%s=\"%s\"", extraName[i], labelEscaper.Replace(extraName[i+1]))
+		}
+		b.WriteByte('}')
+	}
+	b.WriteByte(' ')
+	b.WriteString(formatFloat(v))
+	b.WriteByte('\n')
 }
 
 // labelEscaper escapes a label value for the Prometheus text format, which

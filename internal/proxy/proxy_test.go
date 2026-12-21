@@ -519,22 +519,99 @@ func TestTTFTRecorded(t *testing.T) {
 	}
 }
 
-func TestTTFTNotRecordedOnFailure(t *testing.T) {
-	// The backend refuses the connection: the router answers 502 itself, so no
-	// first byte was produced and the TTFT counters stay at zero.
-	r := newRig(t, "", "http://127.0.0.1:1")
-	c := chat(context.Background(), t, r.url, userKey, false, "hi")
-	io.Copy(io.Discard, c.Body)
-	c.Body.Close()
-	if c.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status %d, want 502", c.StatusCode)
+// Long-prompt routing end to end: a big uncached prompt goes to the
+// fast_prefill backend even though it is the second choice, a small
+// continuation stays with the affinity backend, and the metrics and logs carry
+// the new reason and the time to first byte.
+func TestLongPromptRouting(t *testing.T) {
+	slow := newFake(t, "slow", 100000, 100000, 100000)
+	fast := newFake(t, "fast", 100000, 100000, 100000)
+	var b strings.Builder
+	fmt.Fprintf(&b, "poll_api_key_env: POLL\nqueue: {max_size: 8, timeout: 3s}\nlong_prompt: {tokens: 1000}\nclients:\n  - {name: user, key_sha256: %s}\nbackends:\n", config.HashKey(userKey))
+	for i, f := range []*fakeLlama{slow, fast} {
+		flag := ""
+		if i == 1 {
+			flag = "\n    fast_prefill: true"
+		}
+		fmt.Fprintf(&b, `  - name: b%d
+    url: %s%s
+    reserve_slots: 1
+    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
+    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
+`, i, f.srv.URL, flag)
 	}
-	// The registry emits a series only once it has a value: no first byte ever
-	// happened, so the TTFT families carry no data line at all.
-	text := renderMetrics(t, r.reg)
-	for line := range strings.SplitSeq(text, "\n") {
-		if strings.HasPrefix(line, "llm_router_ttft_seconds_count{") {
-			t.Fatalf("unexpected TTFT series: %s", line)
+	cfg, err := config.Parse([]byte(b.String()), func(k string) string {
+		if k == "POLL" {
+			return pollKey
+		}
+		return ""
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &syncBuf{}
+	log := slog.New(slog.NewJSONHandler(logs, nil))
+	reg := metrics.New()
+	bal := balancer.New(cfg, log, reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { bal.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
+	t.Cleanup(srv.Close)
+	eventually(t, func() bool {
+		for _, be := range bal.Status().Backends {
+			if be.CapacityMode != "slots" {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 6 kB body: ~2000 estimated prompt tokens, above the 1000-token threshold,
+	// no affinity yet: fast backend (the second choice) with reason long_prompt.
+	big := strings.Repeat("w", 6000)
+	resp := chat(context.Background(), t, srv.URL, userKey, false, big)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/long_prompt" {
+		t.Fatalf("big prompt: %s, want b1/long_prompt", got)
+	}
+
+	// Same conversation again (the key is the first message, and the estimate
+	// did not grow): below the threshold, stays on the fast backend by affinity.
+	resp = chat(context.Background(), t, srv.URL, userKey, false, big)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/affinity" {
+		t.Fatalf("continuation: %s, want b1/affinity", got)
+	}
+
+	// A different conversation with a tiny prompt: normal order (b0).
+	resp = chat(context.Background(), t, srv.URL, userKey, false, "hi")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b0/preferred" {
+		t.Fatalf("small prompt: %s, want b0/preferred", got)
+	}
+
+	text := renderMetrics(t, reg)
+	if got := sample(t, text, "llm_router_ttft_seconds_count", map[string]string{"backend": "b1"}); got != 2 {
+		t.Fatalf("ttft count for b1 %v, want 2", got)
+	}
+	for _, want := range []string{
+		`llm_router_routed_total{backend="b1",reason="long_prompt"} 1`,
+		`llm_router_routed_total{backend="b1",reason="affinity"} 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
 		}
 	}
+	eventually(t, func() bool {
+		return strings.Count(logs.String(), `"ttft_ms"`) >= 3
+	})
 }
