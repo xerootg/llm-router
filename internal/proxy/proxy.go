@@ -39,11 +39,39 @@ type Proxy struct {
 	mUpstream  *metrics.Vec
 	mRetries   *metrics.Vec
 	mTtft      *metrics.Histogram
+	mDecode    *metrics.Histogram
 }
 
 // ttftBuckets cover the range from a warm cache hit to a deep-context prefill
 // on a slow backend.
 var ttftBuckets = []float64{0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256}
+
+const (
+	// framingEvents is how many more events than tokens a llama-server stream
+	// carries: the chunk with the finish reason and the closing "[DONE]" of the
+	// OpenAI formats. The Anthropic format frames with about five, so three of
+	// its events count as tokens: its shortest measured answers read about 10
+	// percent high, and longer ones less.
+	framingEvents = 2
+	// minDecodeTokens leaves short answers out: with few tokens, one event
+	// arriving late moves the speed by a large factor.
+	minDecodeTokens = 32
+	// minDecodeSpan leaves out a stream whose events reached the proxy within
+	// less than a millisecond: there is no time in it to measure.
+	minDecodeSpan = time.Millisecond
+)
+
+// decodeSpeed is the tokens per second of a stream of events data events whose
+// first and last one reached the proxy at first and last. ok is false for a
+// stream too short to measure, or whose events came within less than minDecodeSpan.
+func decodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool) {
+	tokens := events - framingEvents
+	span := last.Sub(first)
+	if tokens < minDecodeTokens || span < minDecodeSpan {
+		return 0, false
+	}
+	return float64(tokens) / span.Seconds(), true
+}
 
 // New builds the proxy. clients maps hex SHA-256 of API keys to clients.
 func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.Client, log *slog.Logger, reg *metrics.Registry) *Proxy {
@@ -73,6 +101,10 @@ func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.C
 		mRetries:   reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
 		mTtft: reg.Histogram("llm_router_ttft_seconds",
 			"Time from request arrival to the first response body byte, for responses that began with a successful status, by backend. llama-server sends no body before the first token (streams) or the whole answer (non-streaming), so this is the time to first token, queue wait included.", ttftBuckets, "backend"),
+		mDecode: reg.Histogram("llm_router_decode_tokens_per_second",
+			"Speed of one streamed answer by backend, in tokens per second: the stream's data events less the framing ones, divided by the time from the first event to the last. Only successful text/event-stream responses with enough events over at least a millisecond are counted. Non-streaming answers are not measured.",
+			// From a busy small host to a large accelerator serving one stream.
+			[]float64{0.5, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256, 384, 512}, "backend"),
 	}
 }
 
@@ -228,6 +260,59 @@ func (p *Proxy) acquireError(w http.ResponseWriter, err error, dec balancer.Deci
 	return 499
 }
 
+// sseEvents counts the "data:" lines of a server-sent events stream across the
+// boundaries of the chunks it arrives in. llama-server sends one per token. The
+// zero value starts at the first line of the stream. Lines end with a newline:
+// a stream that ends them with a bare carriage return (valid, and never sent
+// by llama-server) is not counted.
+type sseEvents struct {
+	// matched is how many bytes of dataPrefix the current line has matched so
+	// far: len(dataPrefix) once the line's first bytes ruled it out, or it was
+	// counted, and the rest of the line cannot count.
+	matched int
+	n       int
+}
+
+// dataPrefix opens a data event. The other server-sent events fields (event,
+// id, retry, a comment) are framing.
+const dataPrefix = "data:"
+
+// feed counts the data events in one chunk of the stream.
+func (s *sseEvents) feed(p []byte) int {
+	before := s.n
+	for len(p) > 0 {
+		if s.matched < len(dataPrefix) {
+			// The line's first bytes, which may have begun in an earlier chunk.
+			end := len(p)
+			k := 0
+			for k < end && s.matched+k < len(dataPrefix) && p[k] == dataPrefix[s.matched+k] {
+				k++
+			}
+			switch {
+			case s.matched+k == len(dataPrefix):
+				s.n++
+				s.matched = len(dataPrefix)
+				p = p[k:]
+			case k == end:
+				// The chunk ends inside the word being matched.
+				s.matched += k
+			default:
+				s.matched = len(dataPrefix)
+			}
+			if k == end {
+				break
+			}
+		}
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			break
+		}
+		p = p[i+1:]
+		s.matched = 0
+	}
+	return s.n - before
+}
+
 func isDialError(err error) bool {
 	var op *net.OpError
 	return errors.As(err, &op) && op.Op == "dial"
@@ -321,6 +406,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	buf := make([]byte, 32<<10)
 	var n int64
 	var ttftDone bool
+	// A successful event stream is measured for its decode speed: the time
+	// from its first data event to its last, and the events in between.
+	var events sseEvents
+	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	var firstEvent, lastEvent time.Time
 	for {
 		k, rerr := resp.Body.Read(buf)
 		if k > 0 {
@@ -329,6 +419,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 				ttft := time.Since(start)
 				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
 				rl.add("ttft_ms", ttft.Milliseconds())
+			}
+			if streamed && events.feed(buf[:k]) > 0 {
+				now := time.Now()
+				if firstEvent.IsZero() {
+					firstEvent = now
+				}
+				lastEvent = now
 			}
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
@@ -342,6 +439,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			}
 		}
 		if rerr == io.EOF {
+			if streamed {
+				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
+					p.mDecode.Observe(tokPerSec, lease.Backend)
+					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
+				}
+			}
 			break
 		}
 		if rerr != nil {

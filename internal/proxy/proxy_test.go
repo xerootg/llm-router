@@ -43,6 +43,10 @@ type fakeLlama struct {
 	failStatus atomic.Int32
 	active     atomic.Int32
 	served     atomic.Int32
+	// streamEvents, when positive, is how many data events a stream sends,
+	// streamGap apart, instead of the two gated ones.
+	streamEvents atomic.Int32
+	streamGap    time.Duration
 
 	mu       sync.Mutex
 	gate     chan struct{}
@@ -91,6 +95,16 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if n := int(f.streamEvents.Load()); n > 0 {
+			for i := range n {
+				if i > 0 {
+					time.Sleep(f.streamGap)
+				}
+				_, _ = fmt.Fprintf(w, "data: {\"n\":%d}\n\n", i)
+				w.(http.Flusher).Flush()
+			}
+			return
+		}
 		_, _ = io.WriteString(w, "data: {\"n\":1}\n\n")
 		w.(http.Flusher).Flush()
 		if f.breakStream.Load() {
@@ -364,6 +378,15 @@ func TestSpillPriorityAndQueue(t *testing.T) {
 		q.Body.Close()
 		if q.StatusCode != 200 || q.Header.Get("X-LLM-Router-Backend") != "b0" {
 			t.Fatalf("queued request: %d via %s", q.StatusCode, q.Header.Get("X-LLM-Router-Backend"))
+		}
+		// The wait is a distribution, not only a total: one observation, and a positive one.
+		text := renderMetrics(t, r.reg)
+		waited := map[string]string{"reason": "all_busy"}
+		if got := sample(t, text, "llm_router_queue_wait_seconds_count", waited); got != 1 {
+			t.Fatalf("queue wait observations %v, want 1", got)
+		}
+		if got := sample(t, text, "llm_router_queue_wait_seconds_sum", waited); got <= 0 {
+			t.Fatalf("queue wait sum %v, want > 0", got)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("queued request never served")
@@ -664,4 +687,49 @@ func TestLongPromptRouting(t *testing.T) {
 	eventually(t, func() bool {
 		return strings.Count(logs.String(), `"ttft_ms"`) >= 3
 	})
+}
+
+// A long enough stream is measured: one observation per backend with the
+// tokens per second between its first and its last event.
+func TestDecodeSpeedRecorded(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000)
+	a.streamEvents.Store(48)
+	a.streamGap = 2 * time.Millisecond
+	r := newRig(t, "", a.srv.URL)
+	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	b := map[string]string{"backend": "b0"}
+	text := renderMetrics(t, r.reg)
+	if got := sample(t, text, "llm_router_decode_tokens_per_second_count", b); got != 1 {
+		t.Fatalf("decode observations %v, want 1", got)
+	}
+	// 46 tokens over about 47 gaps of 2 ms: near 500. A loaded test machine
+	// sleeps longer, never shorter.
+	if got := sample(t, text, "llm_router_decode_tokens_per_second_sum", b); got < 30 || got > 700 {
+		t.Fatalf("decode speed %v tokens/s, want between 30 and 700", got)
+	}
+	if !strings.Contains(r.logs.b.String(), `"decode_events":48`) {
+		t.Fatalf("request log has no decode_events 48: %s", r.logs.b.String())
+	}
+}
+
+// Short streams and answers that do not stream carry no speed: too few
+// events make it a matter of one late arrival, and a JSON body has none.
+func TestDecodeSpeedNotRecorded(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	c := chat(context.Background(), t, r.url, userKey, true, "hi")
+	readEvent(t, bufio.NewReader(c.Body))
+	a.open()
+	io.Copy(io.Discard, c.Body)
+	c.Body.Close()
+	plain := chat(context.Background(), t, r.url, userKey, false, "hi")
+	io.Copy(io.Discard, plain.Body)
+	plain.Body.Close()
+	for line := range strings.SplitSeq(renderMetrics(t, r.reg), "\n") {
+		if strings.HasPrefix(line, "llm_router_decode_tokens_per_second_count{") {
+			t.Fatalf("unexpected decode speed series: %s", line)
+		}
+	}
 }

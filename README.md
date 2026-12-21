@@ -143,16 +143,19 @@ accident.
 Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_router_backend_slots`,
 `llm_router_backend_inflight`, `llm_router_backend_capacity_mode`, `llm_router_queue_depth`,
 `llm_router_routed_total{backend,reason}`, `llm_router_queued_total{reason}`,
-`llm_router_rejected_total{reason}`, `llm_router_queue_wait_seconds_total`,
+`llm_router_rejected_total{reason}`,
 `llm_router_responses_total{backend,code}`, `llm_router_upstream_errors_total{backend,kind}`,
 `llm_router_connect_retries_total`, `llm_router_health_transitions_total`,
 `llm_router_ttft_seconds` (histogram by backend; time to the first response byte — the time to first
-token on llama-server, queue wait included), and the maintenance lease gauges
-`llm_router_lease_active{backend,holder}`, `llm_router_lease_expiry_timestamp{backend,holder}`
-and `llm_router_lease_state{backend,holder,state}`.
+token on llama-server, queue wait included), `llm_router_queue_wait_seconds` (histogram by queue reason;
+the time a queued request waited for a slot), `llm_router_decode_tokens_per_second` (histogram by
+backend; the speed of one streamed answer, from its first to its last event, for streams of at least 34
+events over at least a millisecond: llama-server sends one event per token and two for framing), and the
+maintenance lease gauges `llm_router_lease_active{backend,holder}`,
+`llm_router_lease_expiry_timestamp{backend,holder}` and `llm_router_lease_state{backend,holder,state}`.
 
 Logs are JSON lines on stdout, one per request, with the client name, estimate, backend, routing reason,
-queue time, time to first byte, status, bytes and duration.
+queue time, time to first byte, the streamed events and tokens per second, status, bytes and duration.
 
 ## Maintenance leases
 

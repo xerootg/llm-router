@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -41,10 +42,56 @@ backends:
 
 func newTestBalancer(t *testing.T, yaml string) (*Balancer, *time.Time) {
 	t.Helper()
-	b := New(testConfig(t, yaml), slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New())
+	b, now, _ := newTestBalancerRegistry(t, yaml)
+	return b, now
+}
+
+// newTestBalancerRegistry also returns the registry the balancer writes to.
+func newTestBalancerRegistry(t *testing.T, yaml string) (*Balancer, *time.Time, *metrics.Registry) {
+	t.Helper()
+	reg := metrics.New()
+	b := New(testConfig(t, yaml), slog.New(slog.NewTextHandler(io.Discard, nil)), reg)
 	now := time.Unix(1_000_000, 0)
 	b.now = func() time.Time { return now }
-	return b, &now
+	return b, &now, reg
+}
+
+// observations sums the _count series of the histogram family name, by label values.
+func observations(t *testing.T, reg *metrics.Registry, name string) map[string]float64 {
+	return series(t, reg, name+"_count")
+}
+
+// sums is the _sum series of the histogram family name, by label values.
+func sums(t *testing.T, reg *metrics.Registry, name string) map[string]float64 {
+	return series(t, reg, name+"_sum")
+}
+
+func series(t *testing.T, reg *metrics.Registry, family string) map[string]float64 {
+	t.Helper()
+	var sb strings.Builder
+	if err := reg.Write(&sb); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]float64{}
+	for line := range strings.SplitSeq(sb.String(), "\n") {
+		if !strings.HasPrefix(line, family+"{") {
+			continue
+		}
+		_, labels, ok := strings.Cut(line, "{")
+		if !ok {
+			continue
+		}
+		labels, value, ok := strings.Cut(labels, "}")
+		if !ok {
+			continue
+		}
+		var v float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(value), "%g", &v); err != nil {
+			t.Fatalf("parse %q: %v", line, err)
+		}
+		out[labels] += v
+	}
+	return out
 }
 
 func acquire(t *testing.T, b *Balancer, a Ask) *Lease {
@@ -168,7 +215,7 @@ backends:
 }
 
 func TestQueueLimits(t *testing.T) {
-	b, _ := newTestBalancer(t, twoBackends)
+	b, now, reg := newTestBalancerRegistry(t, twoBackends)
 	ask := Ask{PromptTokens: 100, NeedTokens: 200}
 	for range 3 {
 		acquire(t, b, ask)
@@ -177,18 +224,28 @@ func TestQueueLimits(t *testing.T) {
 	if _, _, err := b.Acquire(context.Background(), ask); !errors.Is(err, ErrQueueTimeout) {
 		t.Fatalf("got %v, want queue timeout", err)
 	}
-	// Client cancel removes the waiter.
+	// Client cancel removes the waiter. The queue's real timeout is widened first:
+	// the cancel has to land while the request still waits.
+	b.cfg.Queue.Timeout = config.Duration(5 * time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error)
 	go func() { _, _, err := b.Acquire(ctx, ask); errc <- err }()
 	waitQueue(t, b, 1)
+	*now = now.Add(2 * time.Second)
 	cancel()
 	if err := <-errc; !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want canceled", err)
 	}
 	waitQueue(t, b, 0)
+	// Each wait that ended without a slot is one observation of its duration:
+	// the canceled one waited the two seconds the clock moved.
+	if got := observations(t, reg, "llm_router_queue_wait_seconds"); got[`reason="all_busy"`] != 2 {
+		t.Fatalf("queue wait observations after a timeout and a cancel: %v, want 2 for all_busy", got)
+	}
+	if got := sums(t, reg, "llm_router_queue_wait_seconds"); math.Abs(got[`reason="all_busy"`]-2) > 1e-9 {
+		t.Fatalf("queue wait seconds after a timeout and a cancel: %v, want 2 for all_busy", got)
+	}
 	// Queue full.
-	b.cfg.Queue.Timeout = config.Duration(5 * time.Second)
 	for i := range 3 {
 		go func() { _, _, _ = b.Acquire(ctx2(t), ask) }()
 		waitQueue(t, b, i+1)
@@ -199,6 +256,10 @@ func TestQueueLimits(t *testing.T) {
 	// Too large for every backend.
 	if _, _, err := b.Acquire(context.Background(), Ask{PromptTokens: 2_000_000, NeedTokens: 2_000_000}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("got %v, want too large", err)
+	}
+	// A refused request never queued, so it is not observed.
+	if got := observations(t, reg, "llm_router_queue_wait_seconds"); got[`reason="all_busy"`] != 2 {
+		t.Fatalf("queue wait observations after refused requests: %v, want 2 for all_busy", got)
 	}
 }
 
