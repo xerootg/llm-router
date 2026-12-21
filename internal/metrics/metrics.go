@@ -79,9 +79,12 @@ func (r *Registry) GaugeFunc(name, help string, labels []string, collect func(em
 }
 
 // Histogram registers a histogram family with the given upper bounds, which
-// must be positive and strictly increasing. An implicit +Inf bucket closes the
-// series; Write renders _bucket, _sum and _count.
+// must be non-empty, positive and strictly increasing. An implicit +Inf bucket
+// closes the series; Write renders _bucket, _sum and _count.
 func (r *Registry) Histogram(name, help string, buckets []float64, labels ...string) *Histogram {
+	if len(buckets) == 0 {
+		panic(fmt.Sprintf("metric %s: histogram needs at least one bucket", name))
+	}
 	for i, b := range buckets {
 		if i > 0 && b <= buckets[i-1] || b <= 0 {
 			panic(fmt.Sprintf("metric %s: bucket bounds must be positive and strictly increasing", name))
@@ -105,8 +108,12 @@ func (h *Histogram) Observe(v float64, labelValues ...string) {
 		hv = &histValue{counts: make([]uint64, len(h.f.buckets))}
 		h.f.hists[k] = hv
 	}
-	// The smallest bucket whose bound is >= v; past the last bucket = +Inf.
-	hv.counts[min(sort.SearchFloat64s(h.f.buckets, v), len(h.f.buckets)-1)]++
+	// The smallest bucket whose bound is >= v; values above the last finite
+	// bound count only in the implicit +Inf bucket, so every le= bucket stays a
+	// true cumulative "at most" count for histogram_quantile.
+	if idx := sort.SearchFloat64s(h.f.buckets, v); idx < len(h.f.buckets) {
+		hv.counts[idx]++
+	}
 	hv.sum += v
 	hv.count++
 	h.f.mu.Unlock()

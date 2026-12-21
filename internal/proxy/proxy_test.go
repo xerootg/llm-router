@@ -523,6 +523,46 @@ func TestTTFTRecorded(t *testing.T) {
 // fast_prefill backend even though it is the second choice, a small
 // continuation stays with the affinity backend, and the metrics and logs carry
 // the new reason and the time to first byte.
+func TestTTFTNotRecordedOnFailure(t *testing.T) {
+	// The backend refuses the connection: the router answers 502 itself, so no
+	// first byte was produced and the TTFT counters stay at zero.
+	r := newRig(t, "", "http://127.0.0.1:1")
+	c := chat(context.Background(), t, r.url, userKey, false, "hi")
+	io.Copy(io.Discard, c.Body)
+	c.Body.Close()
+	if c.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d, want 502", c.StatusCode)
+	}
+	// The registry emits a series only once it has a value: no first byte ever
+	// happened, so the TTFT families carry no data line at all.
+	text := renderMetrics(t, r.reg)
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.HasPrefix(line, "llm_router_ttft_seconds_count{") {
+			t.Fatalf("unexpected TTFT series: %s", line)
+		}
+	}
+}
+
+// An upstream error response still has body bytes, but only successful
+// responses count toward TTFT.
+func TestTTFTNotRecordedOnErrorStatus(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000, 100000)
+	r := newRig(t, "", a.srv.URL)
+	// A prompt far beyond the fake's slot context makes the backend answer 400.
+	resp := chat(context.Background(), t, r.url, userKey, false, strings.Repeat("w", 400_000))
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode < 400 {
+		t.Fatalf("status %d, want an error status", resp.StatusCode)
+	}
+	text := renderMetrics(t, r.reg)
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.HasPrefix(line, "llm_router_ttft_seconds_count{") {
+			t.Fatalf("unexpected TTFT series: %s", line)
+		}
+	}
+}
+
 func TestLongPromptRouting(t *testing.T) {
 	slow := newFake(t, "slow", 100000, 100000, 100000)
 	fast := newFake(t, "fast", 100000, 100000, 100000)

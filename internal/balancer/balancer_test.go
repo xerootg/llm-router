@@ -520,10 +520,36 @@ backends:
 	if got := uncached(ask(210_000)); got != 100_000 {
 		t.Fatalf("after failed response: uncached %d, want 100000", got)
 	}
-	// A shrinking prompt never estimates negative uncached work.
+	// A shrinking prompt does not shrink the stored estimate (same backend:
+	// keep the max), so a following request estimates no uncached work.
 	l = acquire(t, b, ask(50_000))
 	l.Release(true)
-	if got := uncached(ask(60_000)); got != 10_000 {
-		t.Fatalf("after shrink: uncached %d, want 10000", got)
+	if got := uncached(ask(60_000)); got != 0 {
+		t.Fatalf("after shrink: uncached %d, want 0", got)
+	}
+}
+
+// Parallel requests of one conversation release out of order; the stored
+// prompt estimate must not go backwards (it would overstate the next
+// request's uncached work and could move the conversation for nothing).
+func TestOutOfOrderReleasesKeepMaxPrompt(t *testing.T) {
+	b, _ := newTestBalancer(t, `
+backends:
+  - name: fast
+    url: http://backend-a.example:8080
+    reserve_slots: 1
+    fast_prefill: true
+    capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
+`)
+	ask := func(prompt int) Ask { return Ask{PromptTokens: prompt, NeedTokens: prompt, ConversationKey: "conv"} }
+	l1 := acquire(t, b, ask(100_000))
+	l2 := acquire(t, b, ask(120_000))
+	l2.Release(true)
+	l1.Release(true)
+	b.mu.Lock()
+	got := b.request(ask(130_000), b.now()).UncachedTokens
+	b.mu.Unlock()
+	if got != 10_000 {
+		t.Fatalf("uncached after out-of-order releases %d, want 10000", got)
 	}
 }

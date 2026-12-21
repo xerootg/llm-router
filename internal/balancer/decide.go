@@ -90,8 +90,9 @@ type Policy struct {
 	// AllowDowngrade lets affinity pick a less preferred backend.
 	AllowDowngrade bool
 	// LongPromptTokens is the uncached prompt size at which a request prefers a
-	// fast-prefill backend that has a free slot, even against affinity. 0 or a
-	// size no backend is flagged for disables the rule.
+	// fast-prefill backend that has a free slot, even against affinity. 0
+	// disables the rule (the config default is 16000, so a config can only turn
+	// the rule off by removing the fast_prefill flags).
 	LongPromptTokens int
 }
 
@@ -160,11 +161,23 @@ func Decide(views []View, r Request, p Policy) Decision {
 	// conversation's cache sits elsewhere (the move re-reads the prompt once and
 	// then its cache is there). A request with little or no cached prefix keeps
 	// the normal order, and so does everything when the fast backend is full.
+	// When the affinity backend is itself fast and fits, it wins: its cache
+	// already holds the prefix.
 	if p.LongPromptTokens > 0 && r.UncachedTokens >= p.LongPromptTokens {
+		pick := -1
 		for i, v := range views {
 			if v.FastPrefill && usable(v) && fits(v, need) {
-				return route(i, ReasonLongPrompt)
+				if v.Name == r.Affinity {
+					pick = i
+					break
+				}
+				if pick < 0 {
+					pick = i
+				}
 			}
+		}
+		if pick >= 0 {
+			return route(pick, ReasonLongPrompt)
 		}
 	}
 

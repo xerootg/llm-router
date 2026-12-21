@@ -169,3 +169,15 @@ func TestHysteresis(t *testing.T) {
 		})
 	}
 }
+
+func TestDecideLongPromptPrefersAffinityFastBackend(t *testing.T) {
+	// Two fast backends fit; the conversation's cache sits on the second one,
+	// so moving to the first would re-read the prompt for nothing.
+	first := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, FastPrefill: true}
+	second := View{Name: "small", Healthy: true, Free: []int{m1, k200}, Reserve: 1, MaxCtx: m1, FastPrefill: true}
+	d := Decide([]View{first, second}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
+		Policy{RejectSlack: 1.25, LongPromptTokens: 16_000})
+	if d.Action != Route || d.Backend != "small" || d.Reason != ReasonLongPrompt {
+		t.Fatalf("got %v %q %q, want route small/long_prompt", d.Action, d.Backend, d.Reason)
+	}
+}

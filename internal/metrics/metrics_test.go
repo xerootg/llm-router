@@ -39,7 +39,7 @@ func TestHistogram(t *testing.T) {
 # TYPE t_seconds histogram
 t_seconds_bucket{backend="a",le="1"} 3
 t_seconds_bucket{backend="a",le="2"} 3
-t_seconds_bucket{backend="a",le="4"} 4
+t_seconds_bucket{backend="a",le="4"} 3
 t_seconds_bucket{backend="a",le="+Inf"} 4
 t_seconds_sum{backend="a"} 11.5
 t_seconds_count{backend="a"} 4
