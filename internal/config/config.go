@@ -396,9 +396,6 @@ func (c *Config) validate() error {
 		if b.ReserveSlots < 0 {
 			errs = append(errs, fmt.Errorf("backend %q: reserve_slots must be >= 0", b.Name))
 		}
-		if c.LongPrompt.Tokens < 0 {
-			errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
-		}
 		if b.Health.Initial != "up" && b.Health.Initial != "down" {
 			errs = append(errs, fmt.Errorf("backend %q: health.initial must be up or down", b.Name))
 		}
@@ -428,6 +425,9 @@ func (c *Config) validate() error {
 	}
 	if c.Queue.Size() < 0 {
 		errs = append(errs, errors.New("queue.max_size must be >= 0"))
+	}
+	if c.LongPrompt.Tokens < 0 {
+		errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
 	}
 	return errors.Join(errs...)
 }
