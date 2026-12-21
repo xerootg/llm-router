@@ -132,6 +132,9 @@ func (b *Balancer) TakeMaintenance(name, holder, reason string, ttl time.Duratio
 	}
 	prev := be.maint
 	extend := prev != nil && prev.state != maintReturning && prev.holder == holder
+	if prev != nil && prev.state == maintReturning {
+		return LeaseInfo{}, leaseErr(http.StatusConflict, "the backend is returning from %q's lease; retry after its health check passes", prev.holder)
+	}
 	if prev != nil && !extend {
 		return LeaseInfo{}, leaseErr(http.StatusConflict, "the backend is already leased by %q", prev.holder)
 	}
