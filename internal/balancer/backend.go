@@ -79,46 +79,48 @@ func (b *backend) view(now time.Time) View {
 	if c.MaxInflight > 0 && len(b.leases) >= c.MaxInflight {
 		v.AtCap = true
 	}
-	// The context size is reported even when the backend is out of rotation,
-	// so requests are still judged too large for the fleet as a whole.
-	if b.slotsFresh(now) {
+	// The context size and the busy count are reported even when the backend is out of rotation,
+	// so requests are still judged too large for the fleet as a whole, and /status still says
+	// what runs there.
+	fresh := b.slotsFresh(now)
+	// Requests this router sent that the snapshot cannot show yet take a free slot each: the
+	// smallest that holds them (best fit), else the largest; they count as busy until it can.
+	var unseen []int
+	if fresh {
 		for _, s := range b.snap.slots {
 			v.MaxCtx = max(v.MaxCtx, s.NCtx)
+			if s.IsProcessing {
+				v.BusySlots++
+			}
 		}
+		for _, l := range b.leases {
+			if b.unseen(l, now) {
+				unseen = append(unseen, l.need)
+			}
+		}
+		v.BusySlots += len(unseen)
 	} else {
 		v.MaxCtx = c.FallbackSlotCtx
+		v.BusySlots = len(b.leases)
 	}
 	if !v.Healthy {
 		// Unhealthy or leased out: no slot is usable now.
 		return v
 	}
-	if !b.slotsFresh(now) {
+	if !fresh {
 		n := c.FallbackSlots - len(b.leases)
 		for range max(n, 0) {
 			v.Free = append(v.Free, c.FallbackSlotCtx)
 		}
-		v.BusySlots = len(b.leases)
 		return v
 	}
 	for _, s := range b.snap.slots {
 		if !s.IsProcessing {
 			v.Free = append(v.Free, s.NCtx)
-		} else {
-			v.BusySlots++
-		}
-	}
-	// Requests this router sent that the snapshot cannot show yet take a free
-	// slot each: the smallest that holds them (best fit), else the largest.
-	var unseen []int
-	for _, l := range b.leases {
-		if b.unseen(l, now) {
-			unseen = append(unseen, l.need)
 		}
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(unseen)))
 	sort.Ints(v.Free)
-	// The busy count is what the snapshot shows plus the requests it cannot show yet.
-	v.BusySlots += len(unseen)
 	for _, need := range unseen {
 		if len(v.Free) == 0 {
 			break
@@ -135,7 +137,6 @@ func (b *backend) view(now time.Time) View {
 	return v
 }
 
-// busy counts the processing slots of a snapshot.
 func (s *snapshot) busy() int {
 	n := 0
 	for _, sl := range s.slots {

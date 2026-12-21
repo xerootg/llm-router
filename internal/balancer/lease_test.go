@@ -121,6 +121,13 @@ func TestMaintCapacityReason(t *testing.T) {
 			want:    "fewer than maintenance.min_free_slots",
 		},
 		{
+			name:    "a capped backend before one with room: the free slots of the latter count",
+			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true, Free: []int{1, 2, 3}, BusySlots: 2, MaxBusySlots: 2}, {Name: "c", Healthy: true, Free: []int{1, 2}}},
+			target:  "a",
+			minFree: 1,
+			want:    "",
+		},
+		{
 			name:    "zero minimum only needs a healthy other",
 			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true}},
 			target:  "a",
@@ -735,4 +742,26 @@ func TestMaintPersistenceExpired(t *testing.T) {
 	if len(list) != 1 || list[0].State != StateReturning {
 		t.Fatalf("restored %+v, want returning", list)
 	}
+}
+
+// /status reports what runs on a leased-out backend: the request still in
+// flight counts as busy, no slot is free for the router, and the lease is
+// shown (the backend itself is still healthy).
+func TestMaintStatusShowsBusyOfLeasedOut(t *testing.T) {
+	b, _ := newMaintBalancer(t, "")
+	hold := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10}) // in flight on a
+	if _, err := b.TakeMaintenance("a", "agent", "upgrade", time.Hour, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, bs := range b.Status().Backends {
+		if bs.Name != "a" {
+			continue
+		}
+		if bs.BusySlots != 1 || len(bs.FreeForRouter) != 0 || bs.Lease == nil {
+			t.Fatalf("leased-out a: busy %d, free %v, lease %v; want 1, none, a lease", bs.BusySlots, bs.FreeForRouter, bs.Lease)
+		}
+		hold.Release(false)
+		return
+	}
+	t.Fatal("backend a missing from /status")
 }

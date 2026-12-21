@@ -57,8 +57,8 @@ type View struct {
 	FastPrefill bool
 	// BusySlots is how many of the backend's slots are in use: prompts being
 	// read and answers being generated, as far as the router can see. A stream
-	// that ended just before the router looked can leave it one high for up to
-	// capacity.observe_timeout (where Free reads one low).
+	// that just ended can leave it one high until the next /slots answer, at
+	// most capacity.stale_after (where Free reads one low).
 	BusySlots int
 	// MaxBusySlots is the backend's max_busy_slots setting: at that many busy
 	// slots it fits no new conversation. 0 leaves that to the free slots.
@@ -200,10 +200,12 @@ func Decide(views []View, r Request, p Policy) Decision {
 		for i, v := range views {
 			// The conversation's backend is taken at its cap too (moving it would
 			// read its prompt again elsewhere); the preference order still applies.
+			// When no backend fits a new conversation, its own, which has room, is
+			// still where it goes rather than the queue.
 			if v.Name != r.Affinity || !usable(v) || !hasRoom(v, need) {
 				continue
 			}
-			if p.AllowDowngrade || i <= first {
+			if p.AllowDowngrade || first < 0 || i <= first {
 				return route(i, ReasonAffinity)
 			}
 		}

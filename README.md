@@ -32,7 +32,8 @@ size and quality and sends each request to the best backend that can take it **n
   affinity entry, else the growth since the conversation's last request) reaches `long_prompt.tokens`,
   it prefers a backend flagged `fast_prefill` while that one has a fitting free slot — even against
   affinity, because a big prompt read at a slow backend costs more than re-reading it once at the fast
-  one. Small continuations keep their cache affinity.
+  one. Small continuations keep their cache affinity. A `fast_prefill` backend at its `max_busy_slots`
+  is passed over like one without a free slot.
 - **Queue instead of errors.** When nothing has room, or every backend is at its `max_busy_slots`, the
   request waits (bounded, priority first, then FIFO, up to an hour by default) and is placed as soon
   as a slot frees or a stream ends.
@@ -136,7 +137,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, in-flight, maintenance lease, queue, affinity entries |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |
@@ -188,7 +189,9 @@ llm-router lease wait   -addr http://127.0.0.1:9090 -backend large -timeout 2m
 
 A `take` is refused with `409` and a plain reason when the backends that
 remain cannot carry the traffic (no other healthy backend, or fewer free
-non-reserved slots between them than `maintenance.min_free_slots`); `force`
+non-reserved slots between them than `maintenance.min_free_slots`; a backend
+at its `max_busy_slots` fits no new conversation, so its free slots do not
+count); `force`
 overrides and is logged. Every lease has a holder, a reason and a ttl (capped
 by `maintenance.max_ttl`); the same holder may take again to extend it. An
 expired or released backend reports `returning` until its health check

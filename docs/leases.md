@@ -58,7 +58,9 @@ llm-router lease wait -addr $R -backend large -timeout 2m
   holder extends the lease. Taking a backend someone else holds is refused.
 - **`-force` is for incidents.** It overrides the capacity check that keeps
   enough free slots on the remaining backends, and it is logged. Prefer
-  fixing the capacity problem instead (finish other work, free slots).
+  fixing the capacity problem instead (finish other work, free slots). A
+  backend at its `max_busy_slots` fits no new conversation, so its free slots
+  do not count toward that check.
 - **Watch the states.** `-wait`/`lease wait` return when the backend is
   `drained`; that is your "safe to restart" signal. Do not eyeball it.
 - The lease API is authenticated: export the admin key into your environment

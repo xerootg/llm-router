@@ -57,6 +57,8 @@ func TestDecide(t *testing.T) {
 			nil, Route, "big", ReasonPriority},
 		{"every backend at max_busy_slots: queue", []View{capped(big(5), 1, 1), capped(small(m1, k200), 2, 2)}, Request{PromptTokens: 1000, NeedTokens: 9000},
 			nil, Queue, "", ReasonAllBusy},
+		{"every backend at max_busy_slots: a conversation still goes to its own backend", []View{capped(big(5), 1, 1), capped(small(m1, k200), 2, 2)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "big"},
+			&Policy{RejectSlack: 1.25}, Route, "big", ReasonAffinity},
 		{"max_busy_slots keeps a long prompt off the capped fast backend", []View{small(m1, k200), capped(fast(big(5)), 1, 1)}, Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000},
 			nil, Route, "small", ReasonPreferred},
 		{"preferred down: failover", []View{down(big(5)), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},

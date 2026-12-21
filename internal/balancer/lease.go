@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -88,13 +89,15 @@ func leaseErr(status int, format string, args ...any) *LeaseError {
 // leased), so it cannot help carry anything.
 func capacityReason(views []View, target string, minFree int) string {
 	var free, others int
+	var capped []string
 	for _, v := range views {
 		if v.Name == target || !v.Healthy {
 			continue
 		}
 		others++
 		if v.MaxBusySlots > 0 && v.BusySlots >= v.MaxBusySlots {
-			// At its cap a backend takes no new conversation while another one has room.
+			// At its cap a backend fits no new conversation: its free slots are not capacity.
+			capped = append(capped, v.Name)
 			continue
 		}
 		free += max(len(v.Free)-v.Reserve, 0)
@@ -103,8 +106,12 @@ func capacityReason(views []View, target string, minFree int) string {
 		return "no other healthy backend would remain to serve requests"
 	}
 	if free < minFree {
-		return fmt.Sprintf("the %d remaining healthy backend(s) hold %d free non-reserved slot(s), fewer than maintenance.min_free_slots=%d",
+		reason := fmt.Sprintf("the %d remaining healthy backend(s) hold %d free non-reserved slot(s), fewer than maintenance.min_free_slots=%d",
 			others, free, minFree)
+		if len(capped) > 0 {
+			reason += fmt.Sprintf(" (%s at max_busy_slots, which fits no new conversation)", strings.Join(capped, ", "))
+		}
+		return reason
 	}
 	return ""
 }

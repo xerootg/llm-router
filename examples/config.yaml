@@ -20,7 +20,8 @@ maintenance:
   path: /var/lib/llm-router/leases.json  # lease file (survives restarts; dir must exist). Empty = memory only
   max_ttl: 4h                            # no lease may run longer than this, extensions included
   min_free_slots: 1                      # take is refused unless the remaining backends keep this many
-                                         # free non-reserved slots between them (force overrides)
+                                         # free non-reserved slots between them (force overrides); a backend at
+                                         # its max_busy_slots fits no new conversation, so its free slots do not count
 
 max_body_bytes: 67108864   # 64 MiB
 response_headers: true     # X-LLM-Router-Backend / X-LLM-Router-Reason on responses
