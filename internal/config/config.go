@@ -170,9 +170,10 @@ type Maintenance struct {
 	MaxTTL Duration `yaml:"max_ttl"`
 	// MinFreeSlots is the capacity check on take: the healthy backends that
 	// remain must have at least this many free non-reserved slots between
-	// them, or the lease is refused (unless forced). Explicit 0 keeps only
-	// the "another healthy backend must remain" part of the check. The
-	// default is 1.
+	// them, or the lease is refused (unless forced). A backend at its
+	// max_busy_slots fits no new conversation, so its free slots do not count.
+	// Explicit 0 keeps only the "another healthy backend must remain" part of
+	// the check. The default is 1.
 	MinFreeSlots *int `yaml:"min_free_slots"`
 }
 
@@ -210,9 +211,16 @@ type Backend struct {
 	// FastPrefill marks a backend with a much higher prompt throughput than the
 	// others: requests with a large uncached prompt prefer it while it has a
 	// free slot (see long_prompt).
-	FastPrefill bool     `yaml:"fast_prefill"`
-	Health      Health   `yaml:"health"`
-	Capacity    Capacity `yaml:"capacity"`
+	FastPrefill bool `yaml:"fast_prefill"`
+	// MaxBusySlots is the number of busy slots (a prompt being read or an
+	// answer being generated) at which the router stops starting new
+	// conversations on the backend: the next one goes to a backend further
+	// down the list that has room, or waits. 0, the default, leaves that to
+	// the free slots. A conversation already there keeps its place, and
+	// priority clients are never held back.
+	MaxBusySlots int      `yaml:"max_busy_slots"`
+	Health       Health   `yaml:"health"`
+	Capacity     Capacity `yaml:"capacity"`
 
 	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
 	APIKey string `yaml:"-"`
@@ -440,6 +448,9 @@ func (c *Config) validate() error {
 		}
 		if b.ReserveSlots < 0 {
 			errs = append(errs, fmt.Errorf("backend %q: reserve_slots must be >= 0", b.Name))
+		}
+		if b.MaxBusySlots < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: max_busy_slots must be >= 0", b.Name))
 		}
 		if b.Health.Initial != "up" && b.Health.Initial != "down" {
 			errs = append(errs, fmt.Errorf("backend %q: health.initial must be up or down", b.Name))

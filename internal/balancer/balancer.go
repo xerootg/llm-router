@@ -171,6 +171,14 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
 			emit(float64(len(be.view(now).Free)), be.cfg.Name)
 		}))
+	reg.GaugeFunc("llm_router_backend_busy_slots", "Slots in use on the backend as far as the router can see (the slots snapshot plus requests it cannot show yet).", []string{"backend"},
+		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
+			emit(float64(be.view(now).BusySlots), be.cfg.Name)
+		}))
+	reg.GaugeFunc("llm_router_backend_max_busy_slots", "The backend's max_busy_slots setting: 0 leaves the free slots alone.", []string{"backend"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			emit(float64(be.cfg.MaxBusySlots), be.cfg.Name)
+		}))
 	reg.GaugeFunc("llm_router_backend_slots", "Total slots reported by the backend (fallback_slots when /slots is not used).", []string{"backend"},
 		each(func(be *backend, now time.Time, emit func(float64, ...string)) {
 			n := be.cfg.Capacity.FallbackSlots
@@ -605,6 +613,8 @@ type BackendStatus struct {
 	SlotsAgeMS     int64      `json:"slots_age_ms,omitempty"`
 	Slots          []slotInfo `json:"slots,omitempty"`
 	FreeForRouter  []int      `json:"free_slot_ctx"`
+	BusySlots      int        `json:"busy_slots"`
+	MaxBusySlots   int        `json:"max_busy_slots"`
 	Reserve        int        `json:"reserve_slots"`
 	RouterInflight int        `json:"router_inflight"`
 	// Lease is the backend's maintenance lease, nil (absent) when it has none.
@@ -637,6 +647,8 @@ func (b *Balancer) Status() Status {
 			CapacityMode:   be.mode(now),
 			PollError:      be.pollErr,
 			FreeForRouter:  v.Free,
+			BusySlots:      v.BusySlots,
+			MaxBusySlots:   be.cfg.MaxBusySlots,
 			Reserve:        be.cfg.ReserveSlots,
 			RouterInflight: len(be.leases),
 		}

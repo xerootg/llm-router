@@ -29,10 +29,10 @@ const (
 	ReasonAffinity    = "affinity"      // same conversation prefix as an earlier request
 	ReasonLongPrompt  = "long_prompt"   // large uncached prompt, fast-prefill backend preferred
 	ReasonPreferred   = "preferred"     // the first configured backend had room
-	ReasonSpill       = "spill"         // a more preferred healthy backend was full
+	ReasonSpill       = "spill"         // a more preferred healthy backend was full or at its cap
 	ReasonFailover    = "failover"      // every more preferred backend is down
 	ReasonPassthrough = "passthrough"   // a request that does not take a slot
-	ReasonAllBusy     = "all_busy"      // queue: no healthy backend has room
+	ReasonAllBusy     = "all_busy"      // queue: no healthy backend has room, or none is below its cap
 	ReasonNoHealthy   = "no_healthy"    // queue: no backend is healthy
 	ReasonTooLarge    = "too_large"     // reject: larger than any backend's slots
 	ReasonUnreachable = "unreachable"   // reject: every candidate refused the connection
@@ -55,6 +55,14 @@ type View struct {
 	// FastPrefill marks a backend that prefills much faster than the others
 	// (fast storage, higher prompt throughput).
 	FastPrefill bool
+	// BusySlots is how many of the backend's slots are in use: prompts being
+	// read and answers being generated, as far as the router can see. A stream
+	// that just ended can leave it one high until the next /slots answer, at
+	// most capacity.stale_after (where Free reads one low).
+	BusySlots int
+	// MaxBusySlots is the backend's max_busy_slots setting: at that many busy
+	// slots it fits no new conversation. 0 leaves that to the free slots.
+	MaxBusySlots int
 }
 
 // Request is what the decision needs to know about one request.
@@ -190,10 +198,14 @@ func Decide(views []View, r Request, p Policy) Decision {
 	}
 	if r.Affinity != "" {
 		for i, v := range views {
-			if v.Name != r.Affinity || !usable(v) || !fits(v, need) {
+			// The conversation's backend is taken at its cap too (moving it would
+			// read its prompt again elsewhere); the preference order still applies.
+			// When no backend fits a new conversation, its own, which has room, is
+			// still where it goes rather than the queue.
+			if v.Name != r.Affinity || !usable(v) || !hasRoom(v, need) {
 				continue
 			}
-			if p.AllowDowngrade || i <= first {
+			if p.AllowDowngrade || first < 0 || i <= first {
 				return route(i, ReasonAffinity)
 			}
 		}
@@ -212,8 +224,15 @@ func Decide(views []View, r Request, p Policy) Decision {
 	return route(first, ReasonFailover)
 }
 
-// fits reports whether a non-priority request needing need tokens can start on v now.
+// fits reports whether a non-priority request needing need tokens can start
+// a new conversation on v now.
 func fits(v View, need int) bool {
+	return hasRoom(v, need) && (v.MaxBusySlots <= 0 || v.BusySlots < v.MaxBusySlots)
+}
+
+// hasRoom reports whether v has a free slot for a request needing need tokens
+// that is not kept for priority clients.
+func hasRoom(v View, need int) bool {
 	if v.AtCap || len(v.Free) <= v.Reserve {
 		return false
 	}

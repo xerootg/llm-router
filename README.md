@@ -14,20 +14,30 @@ size and quality and sends each request to the best backend that can take it **n
   plus `max_tokens`) and only picks a backend with a free slot whose context holds it. A request larger
   than every backend gets a clear `413` (`context_length_exceeded`).
 - **Preference order and spill.** Backends are listed best first. The first one with room gets the
-  request; when it is full the next one does (`spill`); when it is down the next one takes over
-  (`failover`).
+  request; when it is full, or at its `max_busy_slots`, the next one does (`spill`); when it is down
+  the next one takes over (`failover`).
 - **Priority clients.** API keys can be marked priority. Their requests always go to the most preferred
   healthy backend that can hold them, whatever its load, and are never spilled while it is up. Pair this
   with a server-side slot reserve so a slot is free for them (`reserve_slots`).
 - **Prompt-cache affinity.** A conversation (same client, model, system prompt and first message) goes
   back to the backend that served it last if that backend has room, so its KV cache is reused.
+- **Spreading streams with `max_busy_slots` (optional, default off).** A backend decodes its streams in one
+  batch, so each stream gets a share of its speed. `max_busy_slots: n` on a backend sends a new
+  conversation to the next backend with room once `n` of its slots are busy (a prompt being read or an
+  answer being generated), instead of adding a stream there. A conversation already on the backend
+  continues there, and priority clients are never held back. Use it only when the later backends are
+  at least as fast as a share of this one: two equal jobs then finish sooner apart. When every
+  backend is at its cap a new conversation waits in the queue, although slots are free.
 - **Long-prompt routing.** When a request's estimated uncached prompt work (the whole prompt with no
   affinity entry, else the growth since the conversation's last request) reaches `long_prompt.tokens`,
   it prefers a backend flagged `fast_prefill` while that one has a fitting free slot — even against
   affinity, because a big prompt read at a slow backend costs more than re-reading it once at the fast
-  one. Small continuations keep their cache affinity.
-- **Queue instead of errors.** When nothing has room, the request waits (bounded, priority first, then
-  FIFO, up to an hour by default) and is placed as soon as a slot frees.
+  one. Small continuations keep their cache affinity. The `long_prompt` rule passes over a
+  `fast_prefill` backend at its `max_busy_slots`, like one without a free slot (a long prompt whose
+  conversation sits there still goes there, by affinity).
+- **Queue instead of errors.** When nothing has room, or every backend is at its `max_busy_slots`, a
+  new conversation waits (bounded, priority first, then FIFO, up to an hour by default) and is placed
+  as soon as a slot frees or a stream ends. A conversation whose own backend has room goes there.
 - **Maintenance leases.** Take a backend out of the pool on purpose (`llm-router lease take`): it
   drains instead of dying — no new requests, in-flight ones finish, and it returns only after the
   lease ends and a health check passes. Capacity is checked first, leases survive restarts, and
@@ -36,7 +46,8 @@ size and quality and sends each request to the best backend that can take it **n
   disconnects cancels the upstream request, which makes `llama-server` stop generating. Long timeouts
   (2 h idle by default).
 - **Connect retry.** A refused connection is retried on the next backend before anything is sent to the
-  client.
+  client. If that one is at its `max_busy_slots`, the request waits in the queue as `all_busy` (a `503`
+  with the queue off), although its slots are free.
 - **Graceful shutdown.** On SIGTERM, `/readyz` fails, the listener closes, and running streams finish
   (up to `shutdown.drain_timeout`). A second SIGTERM or SIGINT exits at once.
 
@@ -111,11 +122,12 @@ Adding a machine is one more entry under `backends`.
 4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
    (`long_prompt`), affinity included.
 5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
-   and the router's own `max_inflight` (if set) is not reached. Affinity backend first if it fits
-   (with `allow_downgrade: false` only if it is not worse than the best fit), then the first fitting
+   the router's own `max_inflight` (if set) is not reached, and it is not at its `max_busy_slots` (if
+   set). Affinity backend first if it has room, at `max_busy_slots` or not (with `allow_downgrade:
+   false` only if it is not worse than the best fit, or when nothing fits), then the first fitting
    backend in order.
-6. Nothing fits: wait in the queue; `503` with `Retry-After` when the queue is full or the wait times
-   out.
+6. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
+   `Retry-After` when the queue is full or the wait times out.
 
 Every response carries `X-LLM-Router-Backend` and `X-LLM-Router-Reason` (`preferred`, `spill`,
 `failover`, `priority`, `affinity`, `long_prompt`, `passthrough`) unless `response_headers: false`.
@@ -127,7 +139,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, in-flight, maintenance lease, queue, affinity entries |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |
@@ -140,7 +152,8 @@ key (`/healthz` and `/readyz` stay open for probes). Without one, the lease
 API refuses every request — it changes routing and must not be open by
 accident.
 
-Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_router_backend_slots`,
+Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_router_backend_busy_slots`,
+`llm_router_backend_max_busy_slots`, `llm_router_backend_slots`,
 `llm_router_backend_inflight`, `llm_router_backend_capacity_mode`, `llm_router_queue_depth`,
 `llm_router_routed_total{backend,reason}`, `llm_router_queued_total{reason}`,
 `llm_router_rejected_total{reason}`,
@@ -178,7 +191,9 @@ llm-router lease wait   -addr http://127.0.0.1:9090 -backend large -timeout 2m
 
 A `take` is refused with `409` and a plain reason when the backends that
 remain cannot carry the traffic (no other healthy backend, or fewer free
-non-reserved slots between them than `maintenance.min_free_slots`); `force`
+non-reserved slots between them than `maintenance.min_free_slots`; a backend
+at its `max_busy_slots` fits no new conversation, so its free slots do not
+count); `force`
 overrides and is logged. Every lease has a holder, a reason and a ttl (capped
 by `maintenance.max_ttl`); the same holder may take again to extend it. An
 expired or released backend reports `returning` until its health check

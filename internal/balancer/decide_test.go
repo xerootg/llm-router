@@ -27,6 +27,7 @@ func TestDecide(t *testing.T) {
 	}
 	down := func(v View) View { v.Healthy = false; return v }
 	fast := func(v View) View { v.FastPrefill = true; return v }
+	capped := func(v View, busy, max int) View { v.BusySlots = busy; v.MaxBusySlots = max; return v }
 	pol := Policy{RejectSlack: 1.25, AllowDowngrade: true, LongPromptTokens: 16_000}
 
 	tests := []struct {
@@ -44,6 +45,22 @@ func TestDecide(t *testing.T) {
 			nil, Route, "small", ReasonSpill},
 		{"two free on preferred: still room", []View{big(2), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
 			nil, Route, "big", ReasonPreferred},
+		{"max_busy_slots reached on preferred: spill", []View{capped(big(5), 1, 1), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "small", ReasonSpill},
+		{"max_busy_slots not reached: preferred", []View{capped(big(5), 1, 2), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "big", ReasonPreferred},
+		{"max_busy_slots 0: no cap", []View{capped(big(5), 9, 0), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Route, "big", ReasonPreferred},
+		{"a conversation on the capped backend keeps its place", []View{capped(big(5), 1, 1), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "big"},
+			nil, Route, "big", ReasonAffinity},
+		{"max_busy_slots does not hold back priority clients", []View{capped(big(5), 1, 1), small(m1, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000, Priority: true},
+			nil, Route, "big", ReasonPriority},
+		{"every backend at max_busy_slots: queue", []View{capped(big(5), 1, 1), capped(small(m1, k200), 2, 2)}, Request{PromptTokens: 1000, NeedTokens: 9000},
+			nil, Queue, "", ReasonAllBusy},
+		{"every backend at max_busy_slots: a conversation still goes to its own backend", []View{capped(big(5), 1, 1), capped(small(m1, k200), 2, 2)}, Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "big"},
+			&Policy{RejectSlack: 1.25}, Route, "big", ReasonAffinity},
+		{"max_busy_slots keeps a long prompt off the capped fast backend", []View{small(m1, k200), capped(fast(big(5)), 1, 1)}, Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000},
+			nil, Route, "small", ReasonPreferred},
 		{"preferred down: failover", []View{down(big(5)), small(k200, k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
 			nil, Route, "small", ReasonFailover},
 		{"all full: queue", []View{big(1), small(k200)}, Request{PromptTokens: 1000, NeedTokens: 9000},
