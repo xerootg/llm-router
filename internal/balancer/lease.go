@@ -100,7 +100,12 @@ func capacityReason(views []View, target string, minFree int) string {
 			capped = append(capped, v.Name)
 			continue
 		}
-		free += max(len(v.Free)-v.Reserve, 0)
+		room := max(len(v.Free)-v.Reserve, 0)
+		if v.MaxBusySlots > 0 {
+			// Below its cap a backend still fits only as many new conversations as it has to spare.
+			room = min(room, v.MaxBusySlots-v.BusySlots)
+		}
+		free += room
 	}
 	if others == 0 {
 		return "no other healthy backend would remain to serve requests"

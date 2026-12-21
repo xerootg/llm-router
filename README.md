@@ -32,11 +32,12 @@ size and quality and sends each request to the best backend that can take it **n
   affinity entry, else the growth since the conversation's last request) reaches `long_prompt.tokens`,
   it prefers a backend flagged `fast_prefill` while that one has a fitting free slot — even against
   affinity, because a big prompt read at a slow backend costs more than re-reading it once at the fast
-  one. Small continuations keep their cache affinity. A `fast_prefill` backend at its `max_busy_slots`
-  is passed over like one without a free slot.
-- **Queue instead of errors.** When nothing has room, or every backend is at its `max_busy_slots`, the
-  request waits (bounded, priority first, then FIFO, up to an hour by default) and is placed as soon
-  as a slot frees or a stream ends.
+  one. Small continuations keep their cache affinity. The `long_prompt` rule passes over a
+  `fast_prefill` backend at its `max_busy_slots`, like one without a free slot (a long prompt whose
+  conversation sits there still goes there, by affinity).
+- **Queue instead of errors.** When nothing has room, or every backend is at its `max_busy_slots`, a
+  new conversation waits (bounded, priority first, then FIFO, up to an hour by default) and is placed
+  as soon as a slot frees or a stream ends. A conversation whose own backend has room goes there.
 - **Maintenance leases.** Take a backend out of the pool on purpose (`llm-router lease take`): it
   drains instead of dying — no new requests, in-flight ones finish, and it returns only after the
   lease ends and a health check passes. Capacity is checked first, leases survive restarts, and
@@ -123,9 +124,10 @@ Adding a machine is one more entry under `backends`.
 5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
    the router's own `max_inflight` (if set) is not reached, and it is not at its `max_busy_slots` (if
    set). Affinity backend first if it has room, at `max_busy_slots` or not (with `allow_downgrade:
-   false` only if it is not worse than the best fit), then the first fitting backend in order.
-6. Nothing fits: wait in the queue; `503` with `Retry-After` when the queue is full or the wait times
-   out.
+   false` only if it is not worse than the best fit, or when nothing fits), then the first fitting
+   backend in order.
+6. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
+   `Retry-After` when the queue is full or the wait times out.
 
 Every response carries `X-LLM-Router-Backend` and `X-LLM-Router-Reason` (`preferred`, `spill`,
 `failover`, `priority`, `affinity`, `long_prompt`, `passthrough`) unless `response_headers: false`.

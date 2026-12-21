@@ -118,6 +118,13 @@ func TestMaintCapacityReason(t *testing.T) {
 			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true, Free: []int{1, 2, 3}, BusySlots: 2, MaxBusySlots: 2}},
 			target:  "a",
 			minFree: 1,
+			want:    "fewer than maintenance.min_free_slots=1 (b at max_busy_slots, which fits no new conversation)",
+		},
+		{
+			name:    "a backend one below its cap fits one new conversation, whatever its free slots",
+			views:   []View{{Name: "a", Healthy: true}, {Name: "b", Healthy: true, Free: []int{1, 2, 3}, BusySlots: 1, MaxBusySlots: 2}},
+			target:  "a",
+			minFree: 2,
 			want:    "fewer than maintenance.min_free_slots",
 		},
 		{
@@ -745,23 +752,35 @@ func TestMaintPersistenceExpired(t *testing.T) {
 }
 
 // /status reports what runs on a leased-out backend: the request still in
-// flight counts as busy, no slot is free for the router, and the lease is
-// shown (the backend itself is still healthy).
+// flight counts as busy, with and without a slots snapshot showing it; no
+// slot is free for the router; and the lease is shown, while the backend
+// itself stays healthy.
 func TestMaintStatusShowsBusyOfLeasedOut(t *testing.T) {
-	b, _ := newMaintBalancer(t, "")
-	hold := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10}) // in flight on a
-	if _, err := b.TakeMaintenance("a", "agent", "upgrade", time.Hour, false); err != nil {
-		t.Fatal(err)
+	for _, withSnapshot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("snapshot %v", withSnapshot), func(t *testing.T) {
+			b, now := newMaintBalancer(t, "")
+			hold := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10}) // in flight on a
+			if withSnapshot {
+				*now = now.Add(time.Second) // /slots answered after the request started, and shows it
+				s := &snapshot{sentAt: *now, gotAt: *now, slots: []slotInfo{{ID: 0, NCtx: 1000, IsProcessing: true}, {ID: 1, NCtx: 1000}}}
+				b.mu.Lock()
+				b.backends[0].observe(s)
+				b.mu.Unlock()
+			}
+			if _, err := b.TakeMaintenance("a", "agent", "upgrade", time.Hour, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, bs := range b.Status().Backends {
+				if bs.Name != "a" {
+					continue
+				}
+				if bs.BusySlots != 1 || len(bs.FreeForRouter) != 0 || bs.Lease == nil || !bs.Healthy {
+					t.Fatalf("leased-out a: busy %d, free %v, lease %v, healthy %v; want 1, none, a lease, healthy", bs.BusySlots, bs.FreeForRouter, bs.Lease, bs.Healthy)
+				}
+				hold.Release(false)
+				return
+			}
+			t.Fatal("backend a missing from /status")
+		})
 	}
-	for _, bs := range b.Status().Backends {
-		if bs.Name != "a" {
-			continue
-		}
-		if bs.BusySlots != 1 || len(bs.FreeForRouter) != 0 || bs.Lease == nil {
-			t.Fatalf("leased-out a: busy %d, free %v, lease %v; want 1, none, a lease", bs.BusySlots, bs.FreeForRouter, bs.Lease)
-		}
-		hold.Release(false)
-		return
-	}
-	t.Fatal("backend a missing from /status")
 }

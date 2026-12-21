@@ -172,9 +172,8 @@ type Maintenance struct {
 	// remain must have at least this many free non-reserved slots between
 	// them, or the lease is refused (unless forced). A backend at its
 	// max_busy_slots fits no new conversation, so its free slots do not count.
-	// Explicit 0 keeps only
-	// the "another healthy backend must remain" part of the check. The
-	// default is 1.
+	// Explicit 0 keeps only the "another healthy backend must remain" part of
+	// the check. The default is 1.
 	MinFreeSlots *int `yaml:"min_free_slots"`
 }
 
