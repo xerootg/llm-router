@@ -224,7 +224,9 @@ func TestQueueLimits(t *testing.T) {
 	if _, _, err := b.Acquire(context.Background(), ask); !errors.Is(err, ErrQueueTimeout) {
 		t.Fatalf("got %v, want queue timeout", err)
 	}
-	// Client cancel removes the waiter.
+	// Client cancel removes the waiter. The queue's real timeout is widened first:
+	// the cancel has to land while the request still waits.
+	b.cfg.Queue.Timeout = config.Duration(5 * time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error)
 	go func() { _, _, err := b.Acquire(ctx, ask); errc <- err }()
@@ -244,7 +246,6 @@ func TestQueueLimits(t *testing.T) {
 		t.Fatalf("queue wait seconds after a timeout and a cancel: %v, want 2 for all_busy", got)
 	}
 	// Queue full.
-	b.cfg.Queue.Timeout = config.Duration(5 * time.Second)
 	for i := range 3 {
 		go func() { _, _, _ = b.Acquire(ctx2(t), ask) }()
 		waitQueue(t, b, i+1)

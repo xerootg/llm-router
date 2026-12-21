@@ -50,8 +50,8 @@ const (
 	// framingEvents is how many more events than tokens a llama-server stream
 	// carries: the chunk with the finish reason and the closing "[DONE]" of the
 	// OpenAI formats. The Anthropic format frames with about five, so three of
-	// its events count as tokens: its answers read up to 9 percent high at
-	// minDecodeTokens, and less when longer.
+	// its events count as tokens: its shortest measured answers read about 10
+	// percent high, and longer ones less.
 	framingEvents = 2
 	// minDecodeTokens leaves short answers out: with few tokens, one event
 	// arriving late moves the speed by a large factor.
@@ -63,7 +63,7 @@ const (
 
 // decodeSpeed is the tokens per second of a stream of events data events whose
 // first and last one reached the proxy at first and last. ok is false for a
-// stream too short to measure, or whose events came within minDecodeSpan.
+// stream too short to measure, or whose events came within less than minDecodeSpan.
 func decodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool) {
 	tokens := events - framingEvents
 	span := last.Sub(first)
