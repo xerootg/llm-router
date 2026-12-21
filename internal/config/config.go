@@ -46,6 +46,11 @@ type Config struct {
 	Listen string `yaml:"listen"`
 	// AdminListen serves /metrics, /status, /healthz and /readyz, e.g. ":9090".
 	AdminListen string `yaml:"admin_listen"`
+	// AdminKeyEnv names an environment variable holding the bearer key for the
+	// admin port. When set, /metrics, /status and /lease/* require it
+	// (/healthz and /readyz stay open for probes). The lease API needs a key
+	// configured: without one it refuses every request.
+	AdminKeyEnv string `yaml:"admin_key_env"`
 	// PollAPIKeyEnv names an environment variable holding the bearer key used for
 	// /slots polling when a backend does not set its own api_key_env.
 	PollAPIKeyEnv string `yaml:"poll_api_key_env"`
@@ -58,14 +63,19 @@ type Config struct {
 	// ResponseHeaders adds X-LLM-Router-Backend and X-LLM-Router-Reason to responses.
 	ResponseHeaders *bool `yaml:"response_headers"`
 
-	Estimate   Estimate   `yaml:"estimate"`
-	Queue      Queue      `yaml:"queue"`
-	Affinity   Affinity   `yaml:"affinity"`
-	LongPrompt LongPrompt `yaml:"long_prompt"`
-	Timeouts   Timeouts   `yaml:"timeouts"`
-	Shutdown   Shutdown   `yaml:"shutdown"`
-	Clients    []Client   `yaml:"clients"`
-	Backends   []Backend  `yaml:"backends"`
+	Estimate    Estimate    `yaml:"estimate"`
+	Queue       Queue       `yaml:"queue"`
+	Affinity    Affinity    `yaml:"affinity"`
+	LongPrompt  LongPrompt  `yaml:"long_prompt"`
+	Maintenance Maintenance `yaml:"maintenance"`
+	Timeouts    Timeouts    `yaml:"timeouts"`
+	Shutdown    Shutdown    `yaml:"shutdown"`
+	Clients     []Client    `yaml:"clients"`
+	Backends    []Backend   `yaml:"backends"`
+
+	// AdminKeyHash is the hex SHA-256 of the admin key, resolved from
+	// AdminKeyEnv. Empty when no key is configured; the raw key is never kept.
+	AdminKeyHash string `yaml:"-"`
 }
 
 // Estimate controls the cheap token estimate made from the request body.
@@ -144,6 +154,34 @@ type Shutdown struct {
 	Delay Duration `yaml:"delay"`
 	// DrainTimeout is how long running requests may take to finish.
 	DrainTimeout Duration `yaml:"drain_timeout"`
+}
+
+// Maintenance configures maintenance leases: taking a backend out of the pool
+// for a while (drain, not kill) without losing track of it.
+type Maintenance struct {
+	// Path persists the leases as a small JSON file so they survive a router
+	// restart. The directory must exist and be writable; every state change is
+	// written atomically (temp file + rename). Empty keeps leases in memory
+	// only. Pick a path on a volume that outlives the process (a mounted
+	// volume, or a plain local file); the file holds no secrets.
+	Path string `yaml:"path"`
+	// MaxTTL caps the ttl of every lease: a lease may be extended, but never
+	// past now + MaxTTL.
+	MaxTTL Duration `yaml:"max_ttl"`
+	// MinFreeSlots is the capacity check on take: the healthy backends that
+	// remain must have at least this many free non-reserved slots between
+	// them, or the lease is refused (unless forced). Explicit 0 keeps only
+	// the "another healthy backend must remain" part of the check. The
+	// default is 1.
+	MinFreeSlots *int `yaml:"min_free_slots"`
+}
+
+// FreeSlots returns the capacity-check minimum after defaults.
+func (m Maintenance) FreeSlots() int {
+	if m.MinFreeSlots == nil {
+		return 1
+	}
+	return *m.MinFreeSlots
 }
 
 // Client identifies a caller by its API key.
@@ -313,6 +351,13 @@ func (c *Config) applyDefaults() {
 	if c.LongPrompt.Tokens == 0 {
 		c.LongPrompt.Tokens = 16000
 	}
+	if c.Maintenance.MaxTTL == 0 {
+		c.Maintenance.MaxTTL = Duration(4 * time.Hour)
+	}
+	if c.Maintenance.MinFreeSlots == nil {
+		n := 1
+		c.Maintenance.MinFreeSlots = &n
+	}
 	if c.Timeouts.Connect == 0 {
 		c.Timeouts.Connect = Duration(5 * time.Second)
 	}
@@ -429,10 +474,23 @@ func (c *Config) validate() error {
 	if c.LongPrompt.Tokens < 0 {
 		errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
 	}
+	if c.Maintenance.MaxTTL < 0 {
+		errs = append(errs, errors.New("maintenance.max_ttl must not be negative"))
+	}
+	if c.Maintenance.MinFreeSlots != nil && *c.Maintenance.MinFreeSlots < 0 {
+		errs = append(errs, errors.New("maintenance.min_free_slots must be >= 0"))
+	}
 	return errors.Join(errs...)
 }
 
 func (c *Config) resolve(getenv func(string) string) error {
+	if c.AdminKeyEnv != "" {
+		k := getenv(c.AdminKeyEnv)
+		if k == "" {
+			return fmt.Errorf("admin_key_env: environment variable %s is empty", c.AdminKeyEnv)
+		}
+		c.AdminKeyHash = HashKey(k)
+	}
 	global := ""
 	if c.PollAPIKeyEnv != "" {
 		global = getenv(c.PollAPIKeyEnv)

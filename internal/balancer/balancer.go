@@ -92,6 +92,13 @@ type Balancer struct {
 	seq      uint64
 	aff      *affinityCache
 
+	// Maintenance lease state (see lease.go). maintWake is replaced (closed
+	// and remade) whenever any lease changes, so waiters can select on it.
+	maintPath    string
+	maintMaxTTL  time.Duration
+	maintMinFree int
+	maintWake    chan struct{}
+
 	mRouted      *metrics.Vec
 	mRejected    *metrics.Vec
 	mQueueWait   *metrics.Vec
@@ -117,7 +124,11 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			AllowDowngrade:   *cfg.Affinity.AllowDowngrade,
 			LongPromptTokens: cfg.LongPrompt.Tokens,
 		},
-		aff: newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
+		aff:          newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
+		maintPath:    cfg.Maintenance.Path,
+		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
+		maintMinFree: cfg.Maintenance.FreeSlots(),
+		maintWake:    make(chan struct{}),
 	}
 	if !*cfg.Affinity.Enabled {
 		b.aff = newAffinityCache(0, 0)
@@ -125,6 +136,7 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 	for i, bc := range cfg.Backends {
 		b.backends = append(b.backends, newBackend(bc, i))
 	}
+	b.loadMaint()
 	b.registerMetrics(reg)
 	return b
 }
@@ -209,6 +221,24 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 			defer b.mu.Unlock()
 			emit(float64(b.aff.len()))
 		})
+	reg.GaugeFunc("llm_router_lease_active", "1 while a maintenance lease keeps a backend out of the pool (draining, drained or returning).", []string{"backend", "holder"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			if be.maint != nil {
+				emit(1, be.cfg.Name, be.maint.holder)
+			}
+		}))
+	reg.GaugeFunc("llm_router_lease_expiry_timestamp", "Unix seconds when the backend's maintenance lease expires.", []string{"backend", "holder"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			if be.maint != nil {
+				emit(float64(be.maint.expires.Unix()), be.cfg.Name, be.maint.holder)
+			}
+		}))
+	reg.GaugeFunc("llm_router_lease_state", "1 for the backend's current maintenance lease state (label state): draining, drained or returning.", []string{"backend", "holder", "state"},
+		each(func(be *backend, _ time.Time, emit func(float64, ...string)) {
+			if be.maint != nil {
+				emit(1, be.cfg.Name, be.maint.holder, be.maint.state.String())
+			}
+		}))
 }
 
 func boolFloat(v bool) float64 {
@@ -238,6 +268,7 @@ func (b *Balancer) Run(ctx context.Context) {
 				return
 			case <-t.C:
 				b.mu.Lock()
+				b.maintSweepLocked(b.now())
 				b.dispatchLocked()
 				b.mu.Unlock()
 			}
@@ -248,6 +279,7 @@ func (b *Balancer) Run(ctx context.Context) {
 
 func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 	for {
+		checkStarted := b.now()
 		err := be.checkHealth(ctx, b.client)
 		if ctx.Err() != nil {
 			return
@@ -269,6 +301,7 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 			b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
 			b.dispatchLocked()
 		}
+		b.maintHealthLocked(be, checkStarted, err == nil)
 		b.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -369,12 +402,12 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 
 func (b *Balancer) passthroughLocked(a Ask) Decision {
 	for i, be := range b.backends {
-		if be.hyst.Healthy && !a.Exclude[be.cfg.Name] {
+		if be.routable() && !a.Exclude[be.cfg.Name] {
 			return Decision{Action: Route, Index: i, Backend: be.cfg.Name, Reason: ReasonPassthrough}
 		}
 	}
 	for _, be := range b.backends {
-		if be.hyst.Healthy {
+		if be.routable() {
 			return Decision{Action: Reject, Index: -1, Reason: ReasonUnreachable}
 		}
 	}
@@ -408,6 +441,8 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 	if l.tracked {
 		l.expectBusy = be.expectedBusy(now)
 		be.leases[l.id] = l
+	} else {
+		be.passthrough++
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -523,7 +558,10 @@ func (b *Balancer) release(l *Lease, served bool) {
 	b.mu.Lock()
 	if l.tracked {
 		l.be.forget(l)
+	} else {
+		l.be.passthrough--
 	}
+	b.maintDrainedLocked(l.be)
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
 	}
@@ -565,6 +603,8 @@ type BackendStatus struct {
 	FreeForRouter  []int      `json:"free_slot_ctx"`
 	Reserve        int        `json:"reserve_slots"`
 	RouterInflight int        `json:"router_inflight"`
+	// Lease is the backend's maintenance lease, nil (absent) when it has none.
+	Lease *LeaseInfo `json:"lease,omitempty"`
 }
 
 // Status is the /status page.
@@ -602,6 +642,10 @@ func (b *Balancer) Status() Status {
 		}
 		if bs.FreeForRouter == nil {
 			bs.FreeForRouter = []int{}
+		}
+		if be.maint != nil {
+			li := be.leaseInfo()
+			bs.Lease = &li
 		}
 		s.Backends = append(s.Backends, bs)
 	}
