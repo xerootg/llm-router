@@ -263,6 +263,11 @@ func TestLeaseDrainEndToEnd(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("release: %d %v", code, out)
 	}
+	// While returning the wait ends but is not drained.
+	code, out = leasePost(t, adminURL, "/lease/wait", `{"backend":"b0","timeout":"1s"}`, leaseTestKey)
+	if code != http.StatusOK || out["drained"] != false {
+		t.Fatalf("wait while returning: %d %v, want drained=false", code, out)
+	}
 	waitLeaseGone(t, adminURL, leaseTestKey, "b0")
 	if got := chat(t, proxyURL, "z").Header.Get("X-LLM-Router-Backend"); got != "b0" {
 		t.Fatalf("after return: on %s, want b0", got)
@@ -472,10 +477,23 @@ func TestLeaseCLI(t *testing.T) {
 	if code := runLease(append([]string{"release", "-backend", "b0", "-holder", "agent"}, addr...), getenv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "returning") {
 		t.Fatalf("release: code %d out %q err %q", code, out.String(), errBuf.String())
 	}
-	// A second release finds no lease: exit 1 with the server's plain reason.
+	// Waiting on a returning backend is not drained: exit 1 with a plain
+	// message.
 	out.Reset()
 	errBuf.Reset()
-	if code := runLease(append([]string{"release", "-backend", "b0"}, addr...), getenv, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "no maintenance lease") {
+	if code := runLease(append([]string{"wait", "-addr", adminURL, "-backend", "b0", "-timeout", "1s"}, addr...), getenv, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "returning") {
+		t.Fatalf("wait returning: code %d out %q err %q", code, out.String(), errBuf.String())
+	}
+	// Waiting on a backend with no lease is also not drained: exit 1.
+	out.Reset()
+	if code := runLease([]string{"wait", "-addr", adminURL, "-backend", "b1", "-timeout", "1s"}, getenv, &out, &errBuf); code != 1 || !strings.Contains(out.String(), "no maintenance lease") {
+		t.Fatalf("wait no lease: code %d out %q err %q", code, out.String(), errBuf.String())
+	}
+	// A second release finds nothing left to release (the record is returning
+	// or already gone): exit 1 either way.
+	out.Reset()
+	errBuf.Reset()
+	if code := runLease(append([]string{"release", "-backend", "b0"}, addr...), getenv, &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "lease") {
 		t.Fatalf("second release: code %d stderr %q", code, errBuf.String())
 	}
 	// A wrong key fails with the server's message.
@@ -487,5 +505,41 @@ func TestLeaseCLI(t *testing.T) {
 	// Missing flags are usage errors.
 	if code := runLease([]string{"take", "-backend", "b0"}, getenv, &out, &errBuf); code != 2 {
 		t.Fatalf("missing holder: code %d, want 2", code)
+	}
+}
+
+// The HTTP client timeout grows with the wait so a long server-side wait is
+// not cut off by the client.
+func TestLeaseClientTimeout(t *testing.T) {
+	tests := []struct {
+		http time.Duration
+		wait string
+		want time.Duration
+	}{
+		{30 * time.Second, "", 30 * time.Second},
+		{30 * time.Second, "bogus", 30 * time.Second},
+		{30 * time.Second, "10s", 40 * time.Second},
+		{30 * time.Second, "5m", 5*time.Minute + 30*time.Second},
+		{2 * time.Minute, "10s", 2 * time.Minute},
+	}
+	for _, tt := range tests {
+		if got := leaseClientTimeout(tt.http, tt.wait); got != tt.want {
+			t.Errorf("leaseClientTimeout(%v, %q) = %v, want %v", tt.http, tt.wait, got, tt.want)
+		}
+	}
+}
+
+// A bad wait value in /lease/take is a 400 with no side effects.
+func TestLeaseTakeWaitValidation(t *testing.T) {
+	tdir := t.TempDir()
+	a, b := newFakeBox(t), newFakeBox(t)
+	_, adminURL := leaseRig(t, leaseConfig(t, filepath.Join(tdir, "leases.json"), true, a, b))
+	code, out := leasePost(t, adminURL, "/lease/take",
+		`{"backend":"b0","holder":"h","reason":"r","ttl":"1h","wait":"abc"}`, leaseTestKey)
+	if code != http.StatusBadRequest {
+		t.Fatalf("bad wait: %d %v, want 400", code, out)
+	}
+	if st := leaseState(t, adminURL, leaseTestKey, "b0"); st != "" {
+		t.Fatalf("a rejected take still holds a lease: %q", st)
 	}
 }

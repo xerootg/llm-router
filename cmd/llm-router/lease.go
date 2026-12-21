@@ -149,6 +149,15 @@ func leaseErrorText(data []byte, status int) string {
 	return fmt.Sprintf("HTTP %d: %s", status, strings.TrimSpace(string(data)))
 }
 
+// leaseClientTimeout sizes the HTTP client timeout: a wait must be able to
+// run to its own timeout on the server, so the client allows wait + 30s.
+func leaseClientTimeout(httpTimeout time.Duration, wait string) time.Duration {
+	if w, err := time.ParseDuration(wait); err == nil && w > 0 {
+		httpTimeout = max(httpTimeout, w+30*time.Second)
+	}
+	return httpTimeout
+}
+
 func leaseTake(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := newLeaseFlags("lease take")
 	addr, keyEnv, httpTimeout := leaseCommon(fs)
@@ -180,7 +189,7 @@ func leaseTake(args []string, getenv func(string) string, stdout, stderr io.Writ
 		"force":   *force,
 		"wait":    *wait,
 	}
-	data, err := leaseDo(getenv, *addr, *keyEnv, *httpTimeout, http.MethodPost, "/lease/take", body)
+	data, err := leaseDo(getenv, *addr, *keyEnv, leaseClientTimeout(*httpTimeout, *wait), http.MethodPost, "/lease/take", body)
 	if err != nil {
 		return leaseFail(stderr, err)
 	}
@@ -197,14 +206,31 @@ func leaseTake(args []string, getenv func(string) string, stdout, stderr io.Writ
 	fmt.Fprintf(stdout, "%s state=%s holder=%s expires=%s\n",
 		resp.Lease.Backend, resp.Lease.State, resp.Lease.Holder, resp.Lease.Expires.Format(time.RFC3339))
 	if resp.Wait != nil {
-		if resp.Wait.Drained {
-			fmt.Fprintf(stdout, "%s drained\n", *backend)
-		} else {
-			fmt.Fprintf(stdout, "%s still %s (timed out)\n", *backend, resp.Wait.State)
-			return 1
+		if code := leaseWaitResult(*backend, resp.Wait.State, resp.Wait.Drained, stdout); code != 0 {
+			return code
 		}
 	}
 	return 0
+}
+
+// leaseWaitResult prints the outcome of a wait and returns the exit code:
+// drained is 0, every other state (still draining on timeout, returning,
+// no lease) is 1 with a plain message.
+func leaseWaitResult(backend, state string, drained bool, stdout io.Writer) int {
+	switch {
+	case drained:
+		fmt.Fprintf(stdout, "%s drained\n", backend)
+		return 0
+	case state == balancer.StateReturning:
+		fmt.Fprintf(stdout, "%s is returning: the lease has ended and the router is waiting for a passing health check\n", backend)
+		return 1
+	case state == "":
+		fmt.Fprintf(stdout, "%s has no maintenance lease\n", backend)
+		return 1
+	default:
+		fmt.Fprintf(stdout, "%s still %s (timed out)\n", backend, state)
+		return 1
+	}
 }
 
 func leaseRelease(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -278,10 +304,5 @@ func leaseWait(args []string, getenv func(string) string, stdout, stderr io.Writ
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return leaseFail(stderr, err)
 	}
-	if resp.Drained {
-		fmt.Fprintf(stdout, "%s drained\n", *backend)
-		return 0
-	}
-	fmt.Fprintf(stdout, "%s still %s (timed out)\n", *backend, resp.State)
-	return 1
+	return leaseWaitResult(*backend, resp.State, resp.Drained, stdout)
 }

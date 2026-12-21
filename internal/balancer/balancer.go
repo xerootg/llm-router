@@ -127,7 +127,7 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 		aff:          newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
 		maintPath:    cfg.Maintenance.Path,
 		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
-		maintMinFree: cfg.Maintenance.MinFreeSlots,
+		maintMinFree: cfg.Maintenance.FreeSlots(),
 		maintWake:    make(chan struct{}),
 	}
 	if !*cfg.Affinity.Enabled {
@@ -279,6 +279,7 @@ func (b *Balancer) Run(ctx context.Context) {
 
 func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 	for {
+		checkStarted := b.now()
 		err := be.checkHealth(ctx, b.client)
 		if ctx.Err() != nil {
 			return
@@ -300,7 +301,7 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 			b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
 			b.dispatchLocked()
 		}
-		b.maintHealthLocked(be)
+		b.maintHealthLocked(be, checkStarted, err == nil)
 		b.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -440,6 +441,8 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 	if l.tracked {
 		l.expectBusy = be.expectedBusy(now)
 		be.leases[l.id] = l
+	} else {
+		be.passthrough++
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -555,8 +558,10 @@ func (b *Balancer) release(l *Lease, served bool) {
 	b.mu.Lock()
 	if l.tracked {
 		l.be.forget(l)
-		b.maintDrainedLocked(l.be)
+	} else {
+		l.be.passthrough--
 	}
+	b.maintDrainedLocked(l.be)
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
 	}

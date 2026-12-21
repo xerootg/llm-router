@@ -170,8 +170,18 @@ type Maintenance struct {
 	MaxTTL Duration `yaml:"max_ttl"`
 	// MinFreeSlots is the capacity check on take: the healthy backends that
 	// remain must have at least this many free non-reserved slots between
-	// them, or the lease is refused (unless forced).
-	MinFreeSlots int `yaml:"min_free_slots"`
+	// them, or the lease is refused (unless forced). Explicit 0 keeps only
+	// the "another healthy backend must remain" part of the check. The
+	// default is 1.
+	MinFreeSlots *int `yaml:"min_free_slots"`
+}
+
+// FreeSlots returns the capacity-check minimum after defaults.
+func (m Maintenance) FreeSlots() int {
+	if m.MinFreeSlots == nil {
+		return 1
+	}
+	return *m.MinFreeSlots
 }
 
 // Client identifies a caller by its API key.
@@ -344,8 +354,9 @@ func (c *Config) applyDefaults() {
 	if c.Maintenance.MaxTTL == 0 {
 		c.Maintenance.MaxTTL = Duration(4 * time.Hour)
 	}
-	if c.Maintenance.MinFreeSlots == 0 {
-		c.Maintenance.MinFreeSlots = 1
+	if c.Maintenance.MinFreeSlots == nil {
+		n := 1
+		c.Maintenance.MinFreeSlots = &n
 	}
 	if c.Timeouts.Connect == 0 {
 		c.Timeouts.Connect = Duration(5 * time.Second)
@@ -466,7 +477,7 @@ func (c *Config) validate() error {
 	if c.Maintenance.MaxTTL < 0 {
 		errs = append(errs, errors.New("maintenance.max_ttl must not be negative"))
 	}
-	if c.Maintenance.MinFreeSlots < 0 {
+	if c.Maintenance.MinFreeSlots != nil && *c.Maintenance.MinFreeSlots < 0 {
 		errs = append(errs, errors.New("maintenance.min_free_slots must be >= 0"))
 	}
 	return errors.Join(errs...)

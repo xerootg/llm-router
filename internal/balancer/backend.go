@@ -42,6 +42,9 @@ type backend struct {
 	leases       map[uint64]*Lease
 	// maint is the backend's maintenance lease, nil while it serves normally.
 	maint *maintRecord
+	// passthrough counts the in-flight requests that take no slot (they are
+	// not in leases) so a drain waits for them too.
+	passthrough int
 
 	poke       chan struct{}
 	healthPoke chan struct{}

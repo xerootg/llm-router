@@ -75,17 +75,29 @@ func addLeaseHandlers(admin *http.ServeMux, bal *balancer.Balancer) {
 			writeLeaseError(w, http.StatusBadRequest, `ttl is required as a Go duration, e.g. "30m"`)
 			return
 		}
+		// Validate the wait before taking: a rejected request must have no
+		// side effects.
+		var wait time.Duration
+		if req.Wait != "" {
+			wait, err = time.ParseDuration(req.Wait)
+			if err != nil || wait <= 0 {
+				writeLeaseError(w, http.StatusBadRequest, `wait must be empty or a positive Go duration, e.g. "2m"`)
+				return
+			}
+		}
 		li, err := bal.TakeMaintenance(req.Backend, req.Holder, req.Reason, ttl, req.Force)
 		if err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		resp := map[string]any{"lease": li, "drained": li.State == balancer.StateDrained}
-		if wait, perr := time.ParseDuration(req.Wait); perr == nil && wait > 0 {
-			st, reached, werr := bal.WaitMaintenance(r.Context(), req.Backend, wait)
-			if werr == nil {
-				resp["wait"] = map[string]any{"state": st, "drained": reached}
+		if wait > 0 {
+			st, drained, werr := bal.WaitMaintenance(r.Context(), req.Backend, wait)
+			if werr != nil {
+				writeAPIError(w, werr)
+				return
 			}
+			resp["wait"] = map[string]any{"state": st, "drained": drained}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
@@ -117,12 +129,12 @@ func addLeaseHandlers(admin *http.ServeMux, bal *balancer.Balancer) {
 			writeLeaseError(w, http.StatusBadRequest, `timeout is required as a Go duration, e.g. "2m"`)
 			return
 		}
-		st, reached, werr := bal.WaitMaintenance(r.Context(), req.Backend, timeout)
+		st, drained, werr := bal.WaitMaintenance(r.Context(), req.Backend, timeout)
 		if werr != nil {
 			writeAPIError(w, werr)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"backend": req.Backend, "state": st, "drained": reached})
+		writeJSON(w, http.StatusOK, map[string]any{"backend": req.Backend, "state": st, "drained": drained})
 	})
 	admin.HandleFunc("GET /lease/list", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"leases": bal.MaintenanceList()})

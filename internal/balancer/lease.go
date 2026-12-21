@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 )
@@ -44,11 +45,17 @@ func (s maintState) String() string {
 }
 
 // maintRecord is the live lease state of one backend. Guarded by Balancer.mu.
+// returnSince marks when the lease entered returning: only health checks that
+// started after it count toward the return (a check from the lease's active
+// era says nothing about the backend now). okRun counts consecutive passing
+// checks since then.
 type maintRecord struct {
 	holder, reason string
 	state          maintState
 	takenAt        time.Time
 	expires        time.Time
+	returnSince    time.Time
+	okRun          int
 }
 
 // LeaseInfo is one maintenance lease as the API, /status and the lease file
@@ -103,7 +110,9 @@ func capacityReason(views []View, target string, minFree int) string {
 // finish, and the lease reports draining until they have, then drained. A new
 // lease needs a ttl (capped by maintenance.max_ttl) and passes a capacity
 // check on the backends that remain, unless force is set. Taking a backend
-// that the same holder already leases extends the lease.
+// that the same holder already leases extends the lease; an extension skips
+// the capacity check, since the traffic the lease already took is accounted
+// for. A lease that cannot be persisted is not granted.
 func (b *Balancer) TakeMaintenance(name, holder, reason string, ttl time.Duration, force bool) (LeaseInfo, error) {
 	if holder == "" || len(holder) > 256 {
 		return LeaseInfo{}, leaseErr(http.StatusBadRequest, "holder is required and must be at most 256 bytes")
@@ -121,45 +130,53 @@ func (b *Balancer) TakeMaintenance(name, holder, reason string, ttl time.Duratio
 	if be == nil {
 		return LeaseInfo{}, leaseErr(http.StatusNotFound, "unknown backend %q", name)
 	}
-	capNote := capacityReason(b.views(now), name, b.maintMinFree)
-	if capNote != "" && !force {
-		return LeaseInfo{}, leaseErr(http.StatusConflict, "%s", capNote)
+	prev := be.maint
+	extend := prev != nil && prev.state != maintReturning && prev.holder == holder
+	if prev != nil && !extend {
+		return LeaseInfo{}, leaseErr(http.StatusConflict, "the backend is already leased by %q", prev.holder)
+	}
+	if !extend {
+		capNote := capacityReason(b.views(now), name, b.maintMinFree)
+		if capNote != "" && !force {
+			return LeaseInfo{}, leaseErr(http.StatusConflict, "%s", capNote)
+		}
+		if capNote != "" {
+			b.log.Warn("maintenance lease forced past the capacity check", "backend", name, "holder", holder, "capacity", capNote)
+		}
 	}
 	ttl = min(ttl, b.maintMaxTTL)
 	state := maintDraining
-	if len(be.leases) == 0 {
+	if len(be.leases) == 0 && be.passthrough == 0 {
 		state = maintDrained
 	}
 	takenAt := now
 	verb := "taken"
-	if be.maint != nil && be.maint.state != maintReturning && be.maint.holder == holder {
+	if extend {
 		verb = "extended"
-		takenAt = be.maint.takenAt
-	} else if be.maint != nil && be.maint.state != maintReturning {
-		return LeaseInfo{}, leaseErr(http.StatusConflict, "the backend is already leased by %q", be.maint.holder)
+		takenAt = prev.takenAt
 	}
-	be.maint = &maintRecord{
+	rec := &maintRecord{
 		holder:  holder,
 		reason:  reason,
 		state:   state,
 		takenAt: takenAt,
 		expires: now.Add(ttl),
 	}
-	if force && capNote != "" {
-		b.log.Warn("maintenance lease forced past the capacity check", "backend", name, "holder", holder, "capacity", capNote)
-	} else {
-		b.log.Info("maintenance lease "+verb, "backend", name, "holder", holder, "reason", reason,
-			"state", state.String(), "expires", be.maint.expires.Format(time.RFC3339))
+	be.maint = rec
+	if err := b.saveMaintLocked(); err != nil {
+		be.maint = prev // the lease is not granted if it cannot be persisted
+		return LeaseInfo{}, leaseErr(http.StatusInternalServerError, "persisting the lease failed, not granted: %v", err)
 	}
-	b.saveMaintLocked()
+	b.log.Info("maintenance lease "+verb, "backend", name, "holder", holder, "reason", reason,
+		"state", state.String(), "expires", rec.expires.Format(time.RFC3339))
 	b.maintChangedLocked()
 	b.dispatchLocked()
 	return be.leaseInfo(), nil
 }
 
 // ReleaseMaintenance ends a lease early. The backend stays out of the pool
-// (state returning) until its health check passes. With holder set, only that
-// holder may release.
+// (state returning) until health checks that started after the release pass.
+// With holder set, only that holder may release.
 func (b *Balancer) ReleaseMaintenance(name, holder string) (LeaseInfo, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -173,14 +190,18 @@ func (b *Balancer) ReleaseMaintenance(name, holder string) (LeaseInfo, error) {
 	if holder != "" && holder != be.maint.holder {
 		return LeaseInfo{}, leaseErr(http.StatusConflict, "the lease is held by %q", be.maint.holder)
 	}
-	b.maintEndLocked(be, "released")
+	if be.maint.state == maintReturning {
+		return LeaseInfo{}, leaseErr(http.StatusNotFound, "the lease has already ended; the backend is returning")
+	}
+	if err := b.maintEndLocked(be, "released"); err != nil {
+		return LeaseInfo{}, leaseErr(http.StatusInternalServerError, "releasing failed, lease still held: %v", err)
+	}
 	return be.leaseInfo(), nil
 }
 
 // WaitMaintenance waits until the backend has no more in-flight requests
 // (drained), its lease ends, or the timeout passes. It returns the observed
-// state ("" when the backend has no lease) and whether that state ends the
-// wait.
+// state ("" when the backend has no lease) and whether that state is drained.
 func (b *Balancer) WaitMaintenance(ctx context.Context, name string, timeout time.Duration) (string, bool, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -197,7 +218,7 @@ func (b *Balancer) WaitMaintenance(ctx context.Context, name string, timeout tim
 				state = be.maint.state.String()
 			}
 			b.mu.Unlock()
-			return state, true, nil
+			return state, state == StateDrained, nil
 		}
 		wake := b.maintWake
 		b.mu.Unlock()
@@ -217,7 +238,7 @@ func (b *Balancer) WaitMaintenance(ctx context.Context, name string, timeout tim
 			be = b.backendLocked(name)
 			if be == nil {
 				b.mu.Unlock()
-				return "", true, nil
+				return "", false, nil
 			}
 		}
 	}
@@ -263,57 +284,100 @@ func (b *Balancer) maintChangedLocked() {
 	b.maintWake = make(chan struct{})
 }
 
-// maintDrainedLocked flips draining to drained when the backend's last
-// in-flight request finished. Caller holds the lock.
+// maintDrainedLocked flips draining to drained when the backend has no
+// in-flight request left (slot requests and slot-less passthrough ones). It is
+// idempotent: the sweep calls it again so a transition whose save failed is
+// retried. Caller holds the lock.
 func (b *Balancer) maintDrainedLocked(be *backend) {
-	if be.maint == nil || be.maint.state != maintDraining || len(be.leases) > 0 {
+	if be.maint == nil || be.maint.state != maintDraining || len(be.leases) > 0 || be.passthrough > 0 {
 		return
 	}
 	be.maint.state = maintDrained
+	if err := b.saveMaintLocked(); err != nil {
+		be.maint.state = maintDraining // retried by the sweep
+		b.log.Error("save maintenance leases", "path", b.maintPath, "error", err)
+		return
+	}
 	b.log.Info("maintenance lease drained", "backend", be.cfg.Name, "holder", be.maint.holder)
-	b.saveMaintLocked()
 	b.maintChangedLocked()
 }
 
 // maintEndLocked ends an active lease (released or expired): the backend
-// stays out of the pool until its health check passes. Caller holds the lock.
-func (b *Balancer) maintEndLocked(be *backend, verb string) {
-	if be.maint == nil || be.maint.state == maintReturning {
-		return
+// stays out of the pool until health checks that started after this pass. If
+// the change cannot be persisted the state is rolled back, so the lease
+// stays held and the sweep retries the expiry. Caller holds the lock.
+func (b *Balancer) maintEndLocked(be *backend, verb string) error {
+	rec := be.maint
+	if rec == nil || rec.state == maintReturning {
+		return nil
 	}
-	be.maint.state = maintReturning
-	b.log.Info("maintenance lease "+verb, "backend", be.cfg.Name, "holder", be.maint.holder,
-		"state", be.maint.state.String(), "expires", be.maint.expires.Format(time.RFC3339))
-	b.saveMaintLocked()
+	prev := rec.state
+	rec.state = maintReturning
+	rec.returnSince = b.now()
+	rec.okRun = 0
+	if err := b.saveMaintLocked(); err != nil {
+		rec.state = prev
+		return err
+	}
+	b.log.Info("maintenance lease "+verb, "backend", be.cfg.Name, "holder", rec.holder,
+		"state", rec.state.String(), "expires", rec.expires.Format(time.RFC3339))
 	b.maintChangedLocked()
 	b.dispatchLocked()
 	select {
 	case be.healthPoke <- struct{}{}:
 	default:
 	}
+	return nil
 }
 
-// maintSweepLocked ends active leases whose expiry has passed. Caller holds
-// the lock (the Run ticker calls it every second).
+// maintSweepLocked ends active leases whose expiry has passed and retries
+// drained transitions that failed to save. Caller holds the lock (the Run
+// ticker calls it every second).
 func (b *Balancer) maintSweepLocked(now time.Time) {
 	for _, be := range b.backends {
-		if be.maint != nil && be.maint.state != maintReturning && !now.Before(be.maint.expires) {
-			b.maintEndLocked(be, "expired")
+		if be.maint == nil || be.maint.state == maintReturning {
+			continue
 		}
+		if !now.Before(be.maint.expires) {
+			if err := b.maintEndLocked(be, "expired"); err != nil {
+				b.log.Error("maintenance lease expiry not persisted; retrying", "backend", be.cfg.Name, "error", err)
+			}
+			continue
+		}
+		b.maintDrainedLocked(be)
 	}
 }
 
 // maintHealthLocked returns a backend to the pool once its lease has ended
-// and a health check passed. Caller holds the lock (the health loop calls it
-// after every check).
-func (b *Balancer) maintHealthLocked(be *backend) {
-	if be.maint == nil || be.maint.state != maintReturning || !be.hyst.Healthy {
+// and Rise health checks that started after that have all passed. A failing
+// check resets the count; a check that started before the lease ended (or
+// while it was still active) is stale and does not count. Caller holds the
+// lock (the health loop calls it after every check).
+func (b *Balancer) maintHealthLocked(be *backend, checkStarted time.Time, checkOK bool) {
+	rec := be.maint
+	if rec == nil || rec.state != maintReturning {
 		return
 	}
-	name, holder := be.cfg.Name, be.maint.holder
+	if !checkOK {
+		rec.okRun = 0
+		return
+	}
+	if !checkStarted.After(rec.returnSince) {
+		return
+	}
+	rec.okRun++
+	if rec.okRun < be.cfg.Health.Rise {
+		return
+	}
+	name, holder, checks := be.cfg.Name, rec.holder, rec.okRun
 	be.maint = nil
-	b.log.Info("backend returned to the pool after maintenance", "backend", name, "holder", holder)
-	b.saveMaintLocked()
+	if err := b.saveMaintLocked(); err != nil {
+		// Roll back so the backend stays out; the next passing check retries.
+		be.maint = rec
+		b.log.Error("save maintenance leases", "path", b.maintPath, "error", err)
+		return
+	}
+	b.log.Info("backend returned to the pool after maintenance", "backend", name, "holder", holder, "checks", checks)
 	b.maintChangedLocked()
 	b.dispatchLocked()
 }
@@ -326,12 +390,13 @@ type maintDisk struct {
 	Leases  []LeaseInfo `json:"leases"`
 }
 
-// saveMaintLocked writes the lease file atomically (temp file, fsync, rename)
-// so leases survive a restart. Writes are small and rare; the caller holds
-// the lock.
-func (b *Balancer) saveMaintLocked() {
+// saveMaintLocked writes the lease file atomically (temp file, fsync, rename,
+// directory fsync) so leases survive a restart. Callers decide whether a
+// failure rolls their change back. The caller holds the lock; writes are
+// small and rare.
+func (b *Balancer) saveMaintLocked() error {
 	if b.maintPath == "" {
-		return
+		return nil
 	}
 	d := maintDisk{Version: maintDiskVersion}
 	for _, be := range b.backends {
@@ -341,8 +406,7 @@ func (b *Balancer) saveMaintLocked() {
 	}
 	data, err := json.Marshal(d)
 	if err != nil {
-		b.log.Error("marshal maintenance leases", "error", err)
-		return
+		return fmt.Errorf("marshal: %w", err)
 	}
 	tmp := b.maintPath + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -356,16 +420,23 @@ func (b *Balancer) saveMaintLocked() {
 			err = os.Rename(tmp, b.maintPath)
 		}
 	}
-	if err != nil {
-		b.log.Error("save maintenance leases", "path", b.maintPath, "error", err)
+	if err == nil {
+		// Make the rename itself durable.
+		dir, derr := os.Open(filepath.Dir(b.maintPath))
+		if derr == nil {
+			err = errors.Join(dir.Sync(), dir.Close())
+		} else {
+			err = derr
+		}
 	}
+	return err
 }
 
 // loadMaint restores persisted leases at startup. A lease still in the future
 // continues as drained (the restart emptied in-flight); an expired one goes
 // straight to returning, so the backend stays out until healthy. A missing
-// file is normal; a broken one is logged and ignored rather than blocking
-// startup over a cache file.
+// file is normal; an unreadable one is moved aside and the router starts
+// without leases rather than blocking over a cache file.
 func (b *Balancer) loadMaint() {
 	if b.maintPath == "" {
 		return
@@ -375,15 +446,18 @@ func (b *Balancer) loadMaint() {
 		if !errors.Is(err, fs.ErrNotExist) {
 			b.log.Error("load maintenance leases", "path", b.maintPath, "error", err)
 		}
+		b.maintCheckWritable()
 		return
 	}
 	var d maintDisk
 	if err := json.Unmarshal(data, &d); err != nil {
-		b.log.Error("load maintenance leases: unreadable file, starting without leases", "path", b.maintPath, "error", err)
+		b.retireBrokenMaintFile("unreadable json", err)
+		b.maintCheckWritable()
 		return
 	}
 	if d.Version != maintDiskVersion {
-		b.log.Error("load maintenance leases: unsupported version, starting without leases", "path", b.maintPath, "version", d.Version)
+		b.retireBrokenMaintFile(fmt.Sprintf("version %d, want %d", d.Version, maintDiskVersion), errVersionMismatch)
+		b.maintCheckWritable()
 		return
 	}
 	byName := map[string]*backend{}
@@ -397,20 +471,50 @@ func (b *Balancer) loadMaint() {
 			b.log.Warn("maintenance lease for an unknown backend dropped", "backend", li.Backend)
 			continue
 		}
-		state := maintDrained
-		if !b.now().Before(li.Expires) {
-			state = maintReturning
-		}
-		be.maint = &maintRecord{
+		rec := &maintRecord{
 			holder:  li.Holder,
 			reason:  li.Reason,
-			state:   state,
 			takenAt: li.TakenAt,
 			expires: li.Expires,
 		}
+		if !b.now().Before(li.Expires) {
+			rec.state = maintReturning
+			rec.returnSince = b.now()
+		} else {
+			rec.state = maintDrained
+		}
+		be.maint = rec
 		restored++
 	}
 	if restored > 0 {
 		b.log.Info("maintenance leases restored", "count", restored, "path", b.maintPath)
+	}
+	b.maintCheckWritable()
+}
+
+var errVersionMismatch = errors.New("unsupported version")
+
+// retireBrokenMaintFile moves an unreadable lease file aside so the router
+// starts without leases and the broken file is kept for inspection.
+func (b *Balancer) retireBrokenMaintFile(why string, err error) {
+	bad := b.maintPath + ".corrupt-" + b.now().UTC().Format("20060102T150405.000000000Z")
+	if rerr := os.Rename(b.maintPath, bad); rerr != nil {
+		b.log.Error("load maintenance leases: unreadable file, and moving it aside failed", "path", b.maintPath, "reason", why, "error", err.Error(), "rename_error", rerr.Error())
+		return
+	}
+	b.log.Error("load maintenance leases: file moved aside, starting without leases", "path", b.maintPath, "moved_to", bad, "reason", why, "error", err.Error())
+}
+
+// maintCheckWritable verifies early that the lease path can be written, so a
+// misconfigured path shows up at startup and not only when a lease is taken.
+func (b *Balancer) maintCheckWritable() {
+	dir := filepath.Dir(b.maintPath)
+	probe := filepath.Join(dir, ".llm-router-lease-probe")
+	f, err := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err == nil {
+		err = errors.Join(f.Close(), os.Remove(probe))
+	}
+	if err != nil {
+		b.log.Error("maintenance.path is not writable; taking leases will fail", "path", b.maintPath, "error", err)
 	}
 }

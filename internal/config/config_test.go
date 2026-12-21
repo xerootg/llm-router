@@ -146,7 +146,7 @@ backends: [{name: a, url: 'http://x.example'}]
 	if c.AdminKeyHash != HashKey("sekrit") {
 		t.Fatalf("admin key hash %q", c.AdminKeyHash)
 	}
-	if c.Maintenance.MaxTTL.D() != 2*time.Hour || c.Maintenance.MinFreeSlots != 1 || c.Maintenance.Path != "/var/lib/llm-router/leases.json" {
+	if c.Maintenance.MaxTTL.D() != 2*time.Hour || c.Maintenance.FreeSlots() != 1 || c.Maintenance.Path != "/var/lib/llm-router/leases.json" {
 		t.Fatalf("maintenance defaults: %+v", c.Maintenance)
 	}
 	// With no key configured there is no hash: the lease API fails closed.
@@ -154,8 +154,17 @@ backends: [{name: a, url: 'http://x.example'}]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.AdminKeyHash != "" || c.Maintenance.MaxTTL.D() != 4*time.Hour {
-		t.Fatalf("no key: hash %q ttl %v", c.AdminKeyHash, c.Maintenance.MaxTTL.D())
+	if c.AdminKeyHash != "" || c.Maintenance.MaxTTL.D() != 4*time.Hour || c.Maintenance.FreeSlots() != 1 {
+		t.Fatalf("no key: hash %q ttl %v min %d", c.AdminKeyHash, c.Maintenance.MaxTTL.D(), c.Maintenance.FreeSlots())
+	}
+	// An explicit 0 keeps the "another healthy backend" check but drops the
+	// slot minimum.
+	c, err = Parse([]byte("maintenance: {min_free_slots: 0}\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Maintenance.FreeSlots() != 0 {
+		t.Fatalf("explicit min_free_slots 0: %d", c.Maintenance.FreeSlots())
 	}
 	if _, err := Parse([]byte("admin_key_env: MISSING\nbackends: [{name: a, url: 'http://x.example'}]"), env(nil), os.ReadFile); err == nil {
 		t.Fatal("empty admin key env must fail")

@@ -28,10 +28,12 @@ backends:
   - name: a
     url: http://backend-a.example:8080
     reserve_slots: 1
+    health: {rise: 2}
     capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
   - name: b
     url: http://backend-b.example:8080
     reserve_slots: 1
+    health: {rise: 2}
     capacity: {fallback_slots: 2, fallback_slot_ctx: 1000000}
 `, path)
 	return testConfig(t, yml)
@@ -212,7 +214,8 @@ func TestMaintLifeCycle(t *testing.T) {
 	if li.State != StateReturning {
 		t.Fatalf("release state %q, want returning", li.State)
 	}
-	// It stays out until a health check passes.
+	// It stays out until Rise health checks that started after the release
+	// pass.
 	b.mu.Lock()
 	routable := b.backends[0].routable()
 	b.mu.Unlock()
@@ -220,8 +223,9 @@ func TestMaintLifeCycle(t *testing.T) {
 		t.Fatal("returning backend is routable")
 	}
 	b.mu.Lock()
-	b.backends[0].hyst.Healthy = true
-	b.maintHealthLocked(b.backends[0])
+	start := b.now().Add(time.Second)
+	b.maintHealthLocked(b.backends[0], start, true)
+	b.maintHealthLocked(b.backends[0], start.Add(time.Second), true)
 	gone := b.backends[0].maint == nil
 	b.mu.Unlock()
 	if !gone {
@@ -365,10 +369,11 @@ func TestMaintExpiry(t *testing.T) {
 	if len(list) != 1 || list[0].State != StateReturning {
 		t.Fatalf("after expiry %+v, want one returning lease", list)
 	}
-	// Healthy again: back to the pool.
+	// Rise passing checks that started after the expiry return it to the pool.
 	b.mu.Lock()
-	b.backends[0].hyst.Healthy = true
-	b.maintHealthLocked(b.backends[0])
+	start := *now
+	b.maintHealthLocked(b.backends[0], start.Add(time.Second), true)
+	b.maintHealthLocked(b.backends[0], start.Add(2*time.Second), true)
 	b.mu.Unlock()
 	if got := len(b.MaintenanceList()); got != 0 {
 		t.Fatalf("leases after health %d, want 0", got)
@@ -385,8 +390,9 @@ func TestMaintExpiry(t *testing.T) {
 
 func TestMaintWait(t *testing.T) {
 	b, _ := newMaintBalancer(t, "")
-	if st, reached, err := b.WaitMaintenance(context.Background(), "a", time.Second); err != nil || !reached || st != "" {
-		t.Fatalf("wait without a lease: %q %v %v, want immediate", st, reached, err)
+	// No lease: not an error, but not drained either.
+	if st, drained, err := b.WaitMaintenance(context.Background(), "a", time.Second); err != nil || drained || st != "" {
+		t.Fatalf("wait without a lease: %q %v %v, want immediate not-drained", st, drained, err)
 	}
 	hold := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
 	if _, err := b.TakeMaintenance("a", "h", "r", time.Hour, true); err != nil {
@@ -395,17 +401,17 @@ func TestMaintWait(t *testing.T) {
 	// Wait times out while requests are in flight.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	st, reached, err := b.WaitMaintenance(ctx, "a", 50*time.Millisecond)
-	if err != nil || reached || st != StateDraining {
-		t.Fatalf("wait: state %q reached %v err %v, want draining/not reached", st, reached, err)
+	st, drained, err := b.WaitMaintenance(ctx, "a", 50*time.Millisecond)
+	if err != nil || drained || st != StateDraining {
+		t.Fatalf("wait: state %q drained %v err %v, want draining/not drained", st, drained, err)
 	}
 	// It returns as soon as the last request finished.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		st, reached, err := b.WaitMaintenance(ctx, "a", 5*time.Second)
-		if err != nil || !reached || st != StateDrained {
-			t.Errorf("wait: state %q reached %v err %v, want drained", st, reached, err)
+		st, drained, err := b.WaitMaintenance(ctx, "a", 5*time.Second)
+		if err != nil || !drained || st != StateDrained {
+			t.Errorf("wait: state %q drained %v err %v, want drained", st, drained, err)
 		}
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -414,6 +420,13 @@ func TestMaintWait(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("wait never returned after drain")
+	}
+	// A returning backend (released) ends the wait but is not drained.
+	if _, err := b.ReleaseMaintenance("a", "h"); err != nil {
+		t.Fatal(err)
+	}
+	if st, drained, err := b.WaitMaintenance(ctx, "a", time.Second); err != nil || drained || st != StateReturning {
+		t.Fatalf("wait returning: state %q drained %v err %v", st, drained, err)
 	}
 	// Unknown backend is an error.
 	if _, _, err := b.WaitMaintenance(ctx, "zz", time.Second); err == nil {
@@ -474,10 +487,12 @@ func TestMaintPersistence(t *testing.T) {
 	if !strings.Contains(string(raw), `"state":"returning"`) {
 		t.Fatalf("released lease not returning in file: %s", raw)
 	}
-	// Health passes: the record is dropped and the file updated.
+	// Rise passing checks after the release: the record is dropped and the
+	// file updated.
 	b2.mu.Lock()
-	b2.backends[0].hyst.Healthy = true
-	b2.maintHealthLocked(b2.backends[0])
+	start := b2.now().Add(time.Second)
+	b2.maintHealthLocked(b2.backends[0], start, true)
+	b2.maintHealthLocked(b2.backends[0], start.Add(time.Second), true)
 	b2.mu.Unlock()
 	raw, err = os.ReadFile(path)
 	if err != nil {
@@ -488,15 +503,206 @@ func TestMaintPersistence(t *testing.T) {
 	}
 }
 
-// A broken lease file must not stop the router; leases just start empty.
-func TestMaintPersistenceBrokenFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "leases.json")
-	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+// A broken or wrong-version lease file is moved aside (kept for inspection)
+// and the router starts without leases.
+func TestMaintBrokenFileMovedAside(t *testing.T) {
+	dir := t.TempDir()
+	logbuf := &strings.Builder{}
+	start := func(path, content string) *Balancer {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b := New(maintConfig(t, path), slog.New(slog.NewTextHandler(logbuf, nil)), metrics.New())
+		b.now = func() time.Time { return time.Now() }
+		return b
+	}
+	// Unreadable json.
+	path := filepath.Join(dir, "leases.json")
+	if b := start(path, "{not json"); len(b.MaintenanceList()) != 0 {
+		t.Fatalf("leases %d, want 0", len(b.MaintenanceList()))
+	}
+	moved, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(moved) != 1 {
+		t.Fatalf("broken file not moved aside: %v %v", moved, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("broken file still at its original path")
+	}
+	if !strings.Contains(logbuf.String(), "moved aside") {
+		t.Fatalf("log: %s", logbuf.String())
+	}
+	// Wrong version.
+	logbuf.Reset()
+	path2 := filepath.Join(dir, "leases2.json")
+	if b := start(path2, `{"version":99,"leases":[]}`); len(b.MaintenanceList()) != 0 {
+		t.Fatalf("leases %d, want 0", len(b.MaintenanceList()))
+	}
+	moved2, err := filepath.Glob(path2 + ".corrupt-*")
+	if err != nil || len(moved2) != 1 {
+		t.Fatalf("wrong-version file not moved aside: %v %v", moved2, err)
+	}
+	if !strings.Contains(logbuf.String(), "version 99") {
+		t.Fatalf("log: %s", logbuf.String())
+	}
+}
+
+// A failed save rolls the take back: the lease is not granted, and the
+// startup log points at the unwritable path.
+func TestMaintPersistFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "leases.json")
+	if err := os.Chmod(dir, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	b := New(maintConfig(t, path), slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New())
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	logbuf := &strings.Builder{}
+	b := New(maintConfig(t, path), slog.New(slog.NewTextHandler(logbuf, nil)), metrics.New())
+	b.now = func() time.Time { return time.Now() }
+	if !strings.Contains(logbuf.String(), "not writable") {
+		t.Fatalf("startup did not flag the unwritable path: %s", logbuf.String())
+	}
+	var le *LeaseError
+	_, err := b.TakeMaintenance("a", "h", "r", time.Hour, true)
+	if !errors.As(err, &le) || le.Status != http.StatusInternalServerError || !strings.Contains(le.Reason, "persisting") {
+		t.Fatalf("take on unwritable path: %v", err)
+	}
 	if got := len(b.MaintenanceList()); got != 0 {
-		t.Fatalf("leases %d, want 0", got)
+		t.Fatalf("leases %d after a rolled-back take, want none", got)
+	}
+	// Releasing a lease that cannot be persisted fails and keeps the lease.
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.TakeMaintenance("a", "h", "r", time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.ReleaseMaintenance("a", "h")
+	if !errors.As(err, &le) || le.Status != http.StatusInternalServerError {
+		t.Fatalf("release on unwritable path: %v", err)
+	}
+	if got := len(b.MaintenanceList()); got != 1 {
+		t.Fatalf("release rolled back but the lease is gone: %d", got)
+	}
+}
+
+// Slot-less passthrough requests hold the drain: the lease stays draining
+// until they finish, too.
+func TestMaintPassthroughHoldsDrain(t *testing.T) {
+	b, _ := newMaintBalancer(t, "")
+	pass := acquire(t, b, Ask{Passthrough: true})
+	if pass.tracked {
+		t.Fatal("passthrough lease must be untracked")
+	}
+	li, err := b.TakeMaintenance("a", "h", "r", time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if li.State != StateDraining {
+		t.Fatalf("state %q, want draining while the passthrough runs", li.State)
+	}
+	if st, drained, err := b.WaitMaintenance(context.Background(), "a", 50*time.Millisecond); err != nil || drained || st != StateDraining {
+		t.Fatalf("wait: %q %v %v, want draining/not drained", st, drained, err)
+	}
+	pass.Release(false)
+	list := b.MaintenanceList()
+	if len(list) != 1 || list[0].State != StateDrained {
+		t.Fatalf("after the passthrough finished: %+v, want drained", list)
+	}
+}
+
+// The return needs Rise passing checks that started after the lease ended:
+// stale passes do not count and a failure resets the count.
+func TestMaintReturnNeedsChecksAfterReturning(t *testing.T) {
+	b, now := newMaintBalancer(t, "")
+	be := b.backends[0]
+	if _, err := b.TakeMaintenance("a", "h", "r", 30*time.Second, true); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(31 * time.Second)
+	b.mu.Lock()
+	b.maintSweepLocked(*now) // returnSince is now
+	start := *now
+	// A pass from before the lease ended is stale.
+	b.maintHealthLocked(be, start.Add(-time.Second), true)
+	if be.maint == nil || be.maint.okRun != 0 {
+		t.Fatal("a check started before the lease ended counted")
+	}
+	// One that started exactly at the transition is not after it.
+	b.maintHealthLocked(be, start, true)
+	if be.maint == nil || be.maint.okRun != 0 {
+		t.Fatal("a check started at the transition counted")
+	}
+	// A failure resets the count.
+	b.maintHealthLocked(be, start.Add(time.Second), true)
+	b.maintHealthLocked(be, start.Add(2*time.Second), false)
+	b.maintHealthLocked(be, start.Add(3*time.Second), true)
+	if be.maint == nil || be.maint.okRun != 1 {
+		t.Fatal("a failing check did not reset the count")
+	}
+	// Rise (=2 here) consecutive passes after the lease ended return it.
+	b.maintHealthLocked(be, start.Add(4*time.Second), true)
+	gone := be.maint == nil
+	b.mu.Unlock()
+	if !gone {
+		t.Fatal("Rise consecutive passing checks did not return the backend")
+	}
+}
+
+// An explicit min_free_slots of 0 keeps only the "another healthy backend"
+// part of the check: an other with just its reserve free is enough.
+func TestMaintMinFreeSlotsZero(t *testing.T) {
+	b := New(testConfig(t, `
+maintenance: {min_free_slots: 0}
+backends:
+  - {name: a, url: 'http://backend-a.example:8080', reserve_slots: 1, health: {rise: 2}, capacity: {fallback_slots: 2, fallback_slot_ctx: 1000}}
+  - {name: b, url: 'http://backend-b.example:8080', reserve_slots: 1, health: {rise: 2}, capacity: {fallback_slots: 2, fallback_slot_ctx: 1000}}
+`), slog.New(slog.NewTextHandler(io.Discard, nil)), metrics.New())
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	// Fill a, then b's last usable slot: b has 0 free non-reserved slots.
+	holdA := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	holdB := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	if holdB.Backend != "b" {
+		t.Fatalf("hold on %s, want b", holdB.Backend)
+	}
+	li, err := b.TakeMaintenance("a", "h", "r", time.Hour, false)
+	if err != nil {
+		t.Fatalf("min_free_slots 0 refused: %v", err)
+	}
+	if li.State != StateDraining {
+		t.Fatalf("state %q, want draining", li.State)
+	}
+	holdA.Release(false)
+	holdB.Release(false)
+}
+
+// An extension by the same holder skips the capacity check; another holder is
+// still refused, and the held-by conflict wins over the capacity reason.
+func TestMaintExtendSkipsCapacity(t *testing.T) {
+	b, _ := newMaintBalancer(t, "")
+	b.mu.Lock()
+	b.backends[1].hyst.Healthy = false
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.backends[1].hyst.Healthy = true
+		b.mu.Unlock()
+	}()
+	if _, err := b.TakeMaintenance("a", "h", "r", 30*time.Minute, true); err != nil {
+		t.Fatal(err)
+	}
+	// The capacity check would refuse a fresh take (b is down); an extension
+	// must not.
+	if _, err := b.TakeMaintenance("a", "h", "longer", time.Hour, false); err != nil {
+		t.Fatalf("extend skipped the capacity check and failed: %v", err)
+	}
+	var le *LeaseError
+	if _, err := b.TakeMaintenance("a", "other", "r", time.Hour, false); !errors.As(err, &le) || le.Status != http.StatusConflict || !strings.Contains(le.Reason, "already leased by") {
+		t.Fatalf("other holder: %v", err)
 	}
 }
 
