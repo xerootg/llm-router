@@ -21,6 +21,12 @@ size and quality and sends each request to the best backend that can take it **n
   with a server-side slot reserve so a slot is free for them (`reserve_slots`).
 - **Prompt-cache affinity.** A conversation (same client, model, system prompt and first message) goes
   back to the backend that served it last if that backend has room, so its KV cache is reused.
+- **Spreading streams with `max_decoders` (optional, default off).** A backend decodes its streams in one
+  batch, so each stream gets a share of its speed. `max_decoders: n` on a backend sends a new
+  conversation to the next backend with room once `n` of its slots are busy, instead of adding a
+  stream there. A conversation already on the backend continues there, and priority clients are never
+  held back. Use it only when the later backends are fast enough for the streams sent to them: two
+  equal jobs finish sooner sharing one fast backend than with one of them on a slow one.
 - **Long-prompt routing.** When a request's estimated uncached prompt work (the whole prompt with no
   affinity entry, else the growth since the conversation's last request) reaches `long_prompt.tokens`,
   it prefers a backend flagged `fast_prefill` while that one has a fitting free slot — even against
@@ -111,9 +117,9 @@ Adding a machine is one more entry under `backends`.
 4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
    (`long_prompt`), affinity included.
 5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
-   and the router's own `max_inflight` (if set) is not reached. Affinity backend first if it fits
-   (with `allow_downgrade: false` only if it is not worse than the best fit), then the first fitting
-   backend in order.
+   the router's own `max_inflight` (if set) is not reached, and it is not at its `max_decoders` (if
+   set). Affinity backend first if it has room, at `max_decoders` or not (with `allow_downgrade:
+   false` only if it is not worse than the best fit), then the first fitting backend in order.
 6. Nothing fits: wait in the queue; `503` with `Retry-After` when the queue is full or the wait times
    out.
 

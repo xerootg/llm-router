@@ -83,6 +83,8 @@ backends:
     url: http://backend-a.example:8080
     reserve_slots: 1         # slots kept free for priority clients
     fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt)
+    # max_decoders: 2        # optional: no new conversation here once 2 slots are busy; the next backend gets it.
+                             # A conversation already here continues here. Default 0: off.
     health:
       path: /health
       interval: 10s

@@ -614,3 +614,42 @@ backends:
 		t.Fatalf("uncached after out-of-order releases %d, want 10000", got)
 	}
 }
+
+// max_decoders: a backend with that many slots busy takes no new conversation
+// while another backend has room; one slot busy on the snapshot and one
+// request the snapshot cannot show yet both count.
+func TestMaxDecodersSpills(t *testing.T) {
+	b, now := newTestBalancer(t, `
+backends:
+  - name: a
+    url: http://backend-a.example:8080
+    max_decoders: 2
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+  - name: b
+    url: http://backend-b.example:8080
+    capacity: {observe_timeout: 30s, stale_after: 10s}
+`)
+	observe := func(be *backend, busy int) {
+		s := &snapshot{sentAt: *now, gotAt: *now}
+		for i := range 4 {
+			s.slots = append(s.slots, slotInfo{ID: i, NCtx: 1000, IsProcessing: i < busy})
+		}
+		b.mu.Lock()
+		be.observe(s)
+		b.mu.Unlock()
+	}
+	observe(b.backends[0], 1)
+	observe(b.backends[1], 0)
+	first := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	if first.Backend != "a" || first.Reason != ReasonPreferred {
+		t.Fatalf("first: %s/%s, want a/preferred", first.Backend, first.Reason)
+	}
+	*now = now.Add(time.Millisecond)
+	// One slot busy and one request in flight the snapshot cannot show yet: the cap of two is reached.
+	second := acquire(t, b, Ask{PromptTokens: 10, NeedTokens: 10})
+	if second.Backend != "b" || second.Reason != ReasonSpill {
+		t.Fatalf("second: %s/%s, want b/spill", second.Backend, second.Reason)
+	}
+	second.Release(false)
+	first.Release(false)
+}

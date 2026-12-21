@@ -108,6 +108,22 @@ func TestExampleConfigParses(t *testing.T) {
 	}
 }
 
+func TestMaxDecodersConfig(t *testing.T) {
+	c, err := Parse([]byte(`backends:
+  - {name: a, url: 'http://x.example', max_decoders: 2}
+  - {name: b, url: 'http://y.example'}
+`), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backends[0].MaxDecoders != 2 || c.Backends[1].MaxDecoders != 0 {
+		t.Fatalf("max_decoders: %d %d, want 2 0", c.Backends[0].MaxDecoders, c.Backends[1].MaxDecoders)
+	}
+	if _, err := Parse([]byte("backends: [{name: a, url: 'http://x.example', max_decoders: -1}]"), env(nil), os.ReadFile); err == nil {
+		t.Fatal("a negative max_decoders was accepted")
+	}
+}
+
 func TestLongPromptConfig(t *testing.T) {
 	c, err := Parse([]byte(`backends:
   - {name: a, url: 'http://x.example', fast_prefill: true}

@@ -74,7 +74,7 @@ func (b *backend) routable() bool {
 
 // view computes what Decide sees. Caller holds the balancer lock.
 func (b *backend) view(now time.Time) View {
-	v := View{Name: b.cfg.Name, Healthy: b.routable(), Reserve: b.cfg.ReserveSlots, FastPrefill: b.cfg.FastPrefill}
+	v := View{Name: b.cfg.Name, Healthy: b.routable(), Reserve: b.cfg.ReserveSlots, FastPrefill: b.cfg.FastPrefill, MaxDecoders: b.cfg.MaxDecoders}
 	c := b.cfg.Capacity
 	if c.MaxInflight > 0 && len(b.leases) >= c.MaxInflight {
 		v.AtCap = true
@@ -97,11 +97,14 @@ func (b *backend) view(now time.Time) View {
 		for range max(n, 0) {
 			v.Free = append(v.Free, c.FallbackSlotCtx)
 		}
+		v.Busy = len(b.leases)
 		return v
 	}
 	for _, s := range b.snap.slots {
 		if !s.IsProcessing {
 			v.Free = append(v.Free, s.NCtx)
+		} else {
+			v.Busy++
 		}
 	}
 	// Requests this router sent that the snapshot cannot show yet take a free
@@ -114,6 +117,8 @@ func (b *backend) view(now time.Time) View {
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(unseen)))
 	sort.Ints(v.Free)
+	// The busy count is what the snapshot shows plus the requests it cannot show yet.
+	v.Busy += len(unseen)
 	for _, need := range unseen {
 		if len(v.Free) == 0 {
 			break

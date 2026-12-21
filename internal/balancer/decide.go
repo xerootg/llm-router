@@ -55,6 +55,12 @@ type View struct {
 	// FastPrefill marks a backend that prefills much faster than the others
 	// (fast storage, higher prompt throughput).
 	FastPrefill bool
+	// Busy is how many of the backend's slots are in use: prompts being read
+	// and answers being generated, as far as the router can see.
+	Busy int
+	// MaxDecoders is the backend's max_decoders setting: 0 leaves the free
+	// slots alone.
+	MaxDecoders int
 }
 
 // Request is what the decision needs to know about one request.
@@ -190,7 +196,9 @@ func Decide(views []View, r Request, p Policy) Decision {
 	}
 	if r.Affinity != "" {
 		for i, v := range views {
-			if v.Name != r.Affinity || !usable(v) || !fits(v, need) {
+			// A conversation on a backend that reached max_decoders continues there:
+			// moving it would read its prompt again elsewhere.
+			if v.Name != r.Affinity || !usable(v) || !hasRoom(v, need) {
 				continue
 			}
 			if p.AllowDowngrade || i <= first {
@@ -212,8 +220,15 @@ func Decide(views []View, r Request, p Policy) Decision {
 	return route(first, ReasonFailover)
 }
 
-// fits reports whether a non-priority request needing need tokens can start on v now.
+// fits reports whether a non-priority request needing need tokens can start
+// a new conversation on v now.
 func fits(v View, need int) bool {
+	return hasRoom(v, need) && (v.MaxDecoders <= 0 || v.Busy < v.MaxDecoders)
+}
+
+// hasRoom reports whether v has a free slot for a request needing need tokens
+// that is not kept for priority clients.
+func hasRoom(v View, need int) bool {
 	if v.AtCap || len(v.Free) <= v.Reserve {
 		return false
 	}
