@@ -14,14 +14,15 @@ const reuseClaim = "full_resident_prefix"
 // Credit returns the cached-token credit a spec-following router gives a
 // request with the chain chain, taken from the signals body signals (§Matching):
 // the largest cached_tokens among the slots whose whole chain is a prefix of
-// the request's. A partial prefix match counts as nothing: the engine can
-// only reuse a slot's resident cache whole. Every deviation — a schema
-// version other than 3, a draining server, a malformed body, a slot without
-// the reuse claim or without a chain, a token count that is missing or not a
+// the request's, and the id of the slot that earned it (-1 when nothing
+// matched). A partial prefix match counts as nothing: the engine can only
+// reuse a slot's resident cache whole. Every deviation — a schema version
+// other than 3, a draining server, a malformed body, a slot without the reuse
+// claim or without a chain, a token count that is missing or not a
 // non-negative integer — contributes zero, so the router can only under-count.
-func Credit(signals []byte, chain []string) int {
+func Credit(signals []byte, chain []string) (int, int64) {
 	if len(chain) == 0 {
-		return 0
+		return 0, -1
 	}
 	var body struct {
 		SchemaVersion *float64     `json:"schema_version"`
@@ -29,14 +30,14 @@ func Credit(signals []byte, chain []string) int {
 		Slots         []signalSlot `json:"slots"`
 	}
 	if err := json.Unmarshal(signals, &body); err != nil {
-		return 0
+		return 0, -1
 	}
 	// A draining server accepts no new work, so whatever it still reports
 	// would be credit spent on a 503.
 	if body.SchemaVersion == nil || *body.SchemaVersion != 3 || body.Draining {
-		return 0
+		return 0, -1
 	}
-	best := 0
+	best, bestSlot := 0, int64(-1)
 	for _, slot := range body.Slots {
 		if slot.Reuse != reuseClaim || len(slot.Prefix.Hashes) == 0 {
 			continue
@@ -52,13 +53,15 @@ func Credit(signals []byte, chain []string) int {
 			}
 		}
 		if match && slot.CachedTokens > best {
-			best = slot.CachedTokens
+			best, bestSlot = slot.CachedTokens, slot.ID
 		}
 	}
-	return best
+	return best, bestSlot
 }
 
 type signalSlot struct {
+	// ID is the slot's conversation index, stable while the server runs.
+	ID int64 `json:"id"`
 	// CachedTokens is the prompt tokens a request reuses from this slot when
 	// the slot's whole chain prefixes the request's. A negative number is
 	// never a count; the max keeps it out.

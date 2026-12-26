@@ -56,10 +56,10 @@ func TestLlamaSignalsViewsAndCache(t *testing.T) {
 	s.Record("small", Sample{DecodeTokS: 55})
 
 	sig := s.Signals(views, Request{Affinity: "big", CachedTokens: 9000})
-	if got := sig["big"]; got != (BackendSignals{BusySlots: 1, FreeSlots: 2, CachedPrefix: 9000}) {
+	if got := sig["big"]; got != (BackendSignals{BusySlots: 1, FreeSlots: 2, CachedPrefix: 9000, MatchedSlot: -1}) {
 		t.Fatalf("big: %+v", got)
 	}
-	if got := sig["small"]; got != (BackendSignals{BusySlots: 3, FreeSlots: 1, DecodeTokS: 55}) {
+	if got := sig["small"]; got != (BackendSignals{BusySlots: 3, FreeSlots: 1, DecodeTokS: 55, MatchedSlot: -1}) {
 		t.Fatalf("small: %+v", got)
 	}
 

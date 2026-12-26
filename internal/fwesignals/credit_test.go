@@ -234,7 +234,7 @@ func TestRouterCreditNeverOvercounts(t *testing.T) {
 			const cachedTokens = 140
 			signals := signalsFor(t, []byte(r.first), r.turn, cachedTokens, 3, false)
 			chain := Chain([]byte(r.followUp), "")
-			credit := Credit(signals, chain)
+			credit, _ := Credit(signals, chain)
 			// What the server reuses for the follow-up: the reported count
 			// when the row says the conversation continues on the slot,
 			// nothing when the spec takes the prefix away.
@@ -270,43 +270,43 @@ func TestCreditRefusals(t *testing.T) {
 		return fmt.Sprintf(`{"schema_version":3,"draining":false,"slots":[{"id":0,"state":"idle","n_ctx":8,"cached_tokens":%s,"reuse":%s,"prefix":{"hashes":%s,"tokens":[1]}}]}`, c, r, h)
 	}
 	full := slot(chain, 140, "full_resident_prefix")
-	if got := Credit([]byte(full), chain); got != 140 {
-		t.Errorf("credit = %d, want 140", got)
+	if got, slotID := Credit([]byte(full), chain); got != 140 || slotID != 0 {
+		t.Errorf("credit = %d, slot %d, want 140 on slot 0", got, slotID)
 	}
-	if got := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":2`, 1)), chain); got != 0 {
+	if got, _ := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":2`, 1)), chain); got != 0 {
 		t.Errorf("schema version 2 must earn no credit")
 	}
-	if got := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":4`, 1)), chain); got != 0 {
+	if got, _ := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":4`, 1)), chain); got != 0 {
 		t.Errorf("schema version above the highest known must earn no credit")
 	}
-	if got := Credit([]byte(strings.Replace(full, `"draining":false`, `"draining":true`, 1)), chain); got != 0 {
+	if got, _ := Credit([]byte(strings.Replace(full, `"draining":false`, `"draining":true`, 1)), chain); got != 0 {
 		t.Errorf("a draining server must earn no credit")
 	}
-	if got := Credit([]byte(slot(chain[:0], 140, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := Credit([]byte(slot(chain[:0], 140, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a slot without a chain must earn no credit")
 	}
 	// A partial prefix is never credited: the slot's cache continues past the
 	// agreed elements.
 	longer := Chain([]byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}`), "")
-	if got := Credit([]byte(slot(longer, 140, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := Credit([]byte(slot(longer, 140, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a slot chain longer than the request's must earn no credit")
 	}
-	if got := Credit([]byte(slot(chain, 140, "longest_common_prefix")), chain); got != 0 {
+	if got, _ := Credit([]byte(slot(chain, 140, "longest_common_prefix")), chain); got != 0 {
 		t.Errorf("an unknown reuse claim must earn no credit")
 	}
-	if got := Credit([]byte(slot(chain, nil, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := Credit([]byte(slot(chain, nil, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a missing token count must earn no credit")
 	}
-	if got := Credit([]byte(`not json`), chain); got != 0 {
+	if got, _ := Credit([]byte(`not json`), chain); got != 0 {
 		t.Errorf("a malformed body must earn no credit")
 	}
-	if got := Credit([]byte(full), nil); got != 0 {
+	if got, _ := Credit([]byte(full), nil); got != 0 {
 		t.Errorf("a request without a chain must earn no credit")
 	}
 	// The largest matching slot wins.
 	signals := fmt.Sprintf(`{"schema_version":3,"draining":false,"slots":[{"id":0,"state":"idle","n_ctx":8,"cached_tokens":9,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[1]}},{"id":1,"state":"idle","n_ctx":8,"cached_tokens":140,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[1]}}]}`, mustJSON(chain), mustJSON(chain))
-	if got := Credit([]byte(signals), chain); got != 140 {
-		t.Errorf("credit = %d, want the largest match (140)", got)
+	if got, slotID := Credit([]byte(signals), chain); got != 140 || slotID != 1 {
+		t.Errorf("credit = %d on slot %d, want the largest match (140 on slot 1)", got, slotID)
 	}
 }
 

@@ -363,9 +363,7 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 			if be.hyst.Healthy {
 				state = "up"
 			}
-			b.mTransitions.Inc(be.cfg.Name, state)
-			b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
-			b.dispatchLocked()
+			b.onHealthTransitionLocked(be, state)
 		}
 		b.maintHealthLocked(be, checkStarted, err == nil)
 		b.mu.Unlock()
@@ -376,6 +374,20 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 		case <-be.healthPoke:
 		}
 	}
+}
+
+// onHealthTransitionLocked handles a backend health flip: count and log it,
+// and forget everything the router believes the backend still holds — across
+// a transition its cached prefixes may have been evicted or lost with a
+// restart, so no stored signals body may earn credit until the next poll.
+func (b *Balancer) onHealthTransitionLocked(be *backend, state string) {
+	b.mTransitions.Inc(be.cfg.Name, state)
+	b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
+	if b.fwe != nil {
+		b.fwe.drop(be.cfg.Name)
+	}
+	be.signalsAt = time.Time{}
+	b.dispatchLocked()
 }
 
 func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
@@ -447,6 +459,9 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 	interval := be.cfg.Capacity.PollInterval.D()
 	failures := 0
 	for {
+		// The poll start time, not its store time, decides whether the body
+		// could have observed a request the router granted meanwhile.
+		pollStart := b.now()
 		body, err := be.pollSignals(ctx, b.client)
 		if ctx.Err() != nil {
 			return
@@ -466,7 +481,7 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
 			}
 			failures = 0
-			b.fwe.store(be.cfg.Name, body)
+			b.fwe.store(be.cfg.Name, body, pollStart)
 			be.signalsAt = b.now()
 			b.dispatchLocked()
 		}
@@ -572,6 +587,14 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		be.leases[l.id] = l
 	} else {
 		be.passthrough++
+	}
+	// The slot whose cached prefix earned this backend the request is now
+	// taken by it: record the grant so the slot earns no credit for any
+	// later request until a body polled after now is stored.
+	if d.Slot >= 0 {
+		if g, ok := b.signals.(GrantRecorder); ok {
+			g.Grant(be.cfg.Name, d.Slot, now)
+		}
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -708,14 +731,23 @@ func (b *Balancer) release(l *Lease, served bool) {
 // ConnectFailed tells the balancer a backend refused a connection, so its next
 // health check runs at once instead of at the next interval.
 func (b *Balancer) ConnectFailed(name string) {
+	b.mu.Lock()
 	for _, be := range b.backends {
 		if be.cfg.Name == name {
+			// The backend just refused a connection: its cached state is not
+			// reachable and may be gone. The stored body describes a backend
+			// that is no longer answering, so nothing earns credit from it.
+			if b.fwe != nil {
+				b.fwe.drop(name)
+			}
+			be.signalsAt = time.Time{}
 			select {
 			case be.healthPoke <- struct{}{}:
 			default:
 			}
 		}
 	}
+	b.mu.Unlock()
 }
 
 // BackendStatus is one backend in the /status page.

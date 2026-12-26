@@ -59,7 +59,7 @@ func (s *llamaSignals) Signals(views []View, r Request) map[string]BackendSignal
 	defer s.mu.Unlock()
 	out := make(map[string]BackendSignals, len(views))
 	for _, v := range views {
-		sig := BackendSignals{BusySlots: v.BusySlots, FreeSlots: len(v.Free)}
+		sig := BackendSignals{BusySlots: v.BusySlots, FreeSlots: len(v.Free), MatchedSlot: -1}
 		if v.Name == r.Affinity {
 			sig.CachedPrefix = r.CachedTokens
 		}

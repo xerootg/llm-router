@@ -53,7 +53,7 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 	if len(chain) != 1 {
 		t.Fatalf("chain = %v", chain)
 	}
-	b.fwe.store("fweone", fweSignalsBody(t, chat, 140))
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), b.now())
 
 	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
 	if l.Backend != "fweone" {
@@ -84,8 +84,8 @@ func TestFweSignalsRates(t *testing.T) {
 		t.Errorf("prefill rate without a stored body = %v, want unknown (0)", got["fweone"].PrefillTokS)
 	}
 	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
-	b.fwe.store("fweone", fweSignalsBody(t, chat, 0))
-	b.fwe.store("plain", []byte(`{"schema_version":3}`))
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 0), b.now())
+	b.fwe.store("plain", []byte(`{"schema_version":3}`), b.now())
 	got := b.signals.Signals(b.views(b.now()), Request{})
 	if got["fweone"].PrefillTokS != 900 || got["fweone"].DecodeTokS != 30 {
 		t.Errorf("rates = %v/%v, want 900/30 for an idle view", got["fweone"].PrefillTokS, got["fweone"].DecodeTokS)
@@ -96,7 +96,7 @@ func TestFweSignalsRates(t *testing.T) {
 		t.Errorf("non-fwe backend read a signals rate: %v", got["plain"].PrefillTokS)
 	}
 	// One busy slot reads the decode rate of bucket 1, split over its streams.
-	b.fwe.store("fweone", []byte(`{"schema_version":3,"rates":{"prefill_tok_s":900,"decode_tok_s":[30,19]},"slots":[]}`))
+	b.fwe.store("fweone", []byte(`{"schema_version":3,"rates":{"prefill_tok_s":900,"decode_tok_s":[30,19]},"slots":[]}`), b.now())
 	views := b.views(b.now())
 	for i := range views {
 		if views[i].Name == "fweone" {
@@ -182,5 +182,124 @@ backends:
 	}
 	if n := series(t, reg, "llm_router_signals_poll_errors_total")[`backend="fweone"`]; n == 0 {
 		t.Errorf("signals poll errors not counted (got %v)", n)
+	}
+}
+
+// creditNow reads the fwe cache credit the scorer signals would give the
+// chain right now, as (tokens, matched slot).
+func creditNow(t *testing.T, b *Balancer, chain []string) (int, int64) {
+	t.Helper()
+	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain})
+	return sig["fweone"].CachedPrefix, sig["fweone"].MatchedSlot
+}
+
+// A request the router granted on a slot consumes it: the second identical
+// follow-up of a finished conversation must earn no credit, because the
+// stored body was polled before the grant and cannot know the slot is taken.
+// Credit returns once a body polled after the grant is stored.
+func TestFweGrantConsumesSlot(t *testing.T) {
+	b, now := newTestBalancer(t, fweScorerYAML)
+	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	chain := fwesignals.Chain(chat, "")
+	if len(chain) != 1 {
+		t.Fatalf("chain = %v", chain)
+	}
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), *now)
+
+	// The conversation finishes a turn on the slot.
+	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	if l.Backend != "fweone" {
+		t.Fatalf("first follow-up went to %s, want fweone", l.Backend)
+	}
+	l.Release(true)
+
+	// The next identical follow-up finds the slot taken.
+	if tokens, slot := creditNow(t, b, chain); tokens != 0 || slot != -1 {
+		t.Errorf("second follow-up credit = %d on slot %d, want 0 on -1: the router credited a slot it had already given away", tokens, slot)
+	}
+
+	// The decision itself names the slot it matched, so the grant hook can
+	// record exactly what was given away.
+	b.mu.Lock()
+	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain}, b.now())
+	b.mu.Unlock()
+	if d.Slot != -1 {
+		t.Errorf("second follow-up decision matched slot %d, want -1 (no slot may earn credit)", d.Slot)
+	}
+
+	// A later poll (started after the grant) sees the slot free again and
+	// its body re-earns the credit.
+	*now = now.Add(time.Second)
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), *now)
+	if tokens, slot := creditNow(t, b, chain); tokens != 140 || slot != 0 {
+		t.Errorf("credit after a newer poll = %d on slot %d, want 140 on 0", tokens, slot)
+	}
+}
+
+// A poll that started before the grant must not lift the suppression even
+// when it is stored after it: only the poll's start time decides whether it
+// could have seen the request take the slot.
+func TestFweGrantSuppressesUntilNewerPollStart(t *testing.T) {
+	b, now := newTestBalancer(t, fweScorerYAML)
+	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	chain := fwesignals.Chain(chat, "")
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), *now)
+	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	l.Release(true)
+
+	// A stale body polled before the grant arrives late: it must not
+	// re-earn credit for the granted slot.
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), *now)
+	if tokens, slot := creditNow(t, b, chain); tokens != 0 || slot != -1 {
+		t.Errorf("credit after re-storing a body polled at the grant time = %d on slot %d, want 0 on -1", tokens, slot)
+	}
+}
+
+// When the health state flips, everything the router believes the backend
+// holds is forgotten, including the stored signals body.
+func TestFweHealthTransitionDropsBody(t *testing.T) {
+	b, _ := newTestBalancer(t, fweScorerYAML)
+	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	chain := fwesignals.Chain(chat, "")
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), b.now())
+	if tokens, slot := creditNow(t, b, chain); tokens != 140 || slot != 0 {
+		t.Fatalf("credit before the transition = %d on slot %d, want 140 on 0", tokens, slot)
+	}
+	var be *backend
+	for _, cand := range b.backends {
+		if cand.cfg.Name == "fweone" {
+			be = cand
+		}
+	}
+	if be == nil {
+		t.Fatal("fweone backend not found")
+	}
+	b.mu.Lock()
+	b.onHealthTransitionLocked(be, "down")
+	b.mu.Unlock()
+	if tokens, _ := creditNow(t, b, chain); tokens != 0 {
+		t.Errorf("credit after a health transition = %d, want 0 (the body no longer describes the backend)", tokens)
+	}
+	b.mu.Lock()
+	zero := be.signalsAt.IsZero()
+	b.mu.Unlock()
+	if !zero {
+		t.Errorf("signals age not reset on a health transition")
+	}
+}
+
+// A refused connection drops the stored body at once: the backend that just
+// refused us may have lost its cache.
+func TestFweConnectFailedDropsBody(t *testing.T) {
+	b, _ := newTestBalancer(t, fweScorerYAML)
+	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	chain := fwesignals.Chain(chat, "")
+	b.fwe.store("fweone", fweSignalsBody(t, chat, 140), b.now())
+	if tokens, _ := creditNow(t, b, chain); tokens != 140 {
+		t.Fatalf("credit before the connection error = %d, want 140", tokens)
+	}
+	b.ConnectFailed("fweone")
+	if tokens, _ := creditNow(t, b, chain); tokens != 0 {
+		t.Errorf("credit after a refused connection = %d, want 0", tokens)
 	}
 }

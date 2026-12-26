@@ -2,6 +2,8 @@
 
 package balancer
 
+import "time"
+
 // BackendSignals is one backend's measured or estimated state as the placement
 // scorers see it. Every field says what the router knows or can estimate right
 // now; a zero rate means "unknown", never "instant".
@@ -9,6 +11,11 @@ type BackendSignals struct {
 	// CachedPrefix is how many tokens of this request's prompt the backend's
 	// prompt cache plausibly holds already.
 	CachedPrefix int
+	// MatchedSlot is the id of the slot that earned CachedPrefix, or -1 when
+	// no slot did. The balancer records a grant against it when the request
+	// is placed here, so the slot cannot earn credit again until a signals
+	// body polled after the grant is stored.
+	MatchedSlot int64
 	// BusySlots and FreeSlots are the live capacity picture (the same numbers
 	// the view carries, so a source that has nothing better can copy them).
 	BusySlots int
@@ -34,6 +41,13 @@ type SignalSource interface {
 type Sample struct {
 	PrefillTokS float64
 	DecodeTokS  float64
+}
+
+// GrantRecorder is the optional part of a signal source that tracks the slots
+// the router itself takes: a request granted with credit from a slot consumes
+// that slot until a signals body polled after the grant is stored.
+type GrantRecorder interface {
+	Grant(backend string, slot int64, at time.Time)
 }
 
 // Sampler is a SignalSource that learns from finished requests. The balancer
