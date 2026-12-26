@@ -66,6 +66,24 @@ func (l *Lease) Release(served bool) {
 	l.once.Do(func() { l.b.release(l, served) })
 }
 
+// RecordTiming reports what the response showed, so the placement signal
+// source's history tracks the backend: ttft is the time to the first response
+// byte (queue wait included) and decodePerStream the streamed decode rate in
+// tokens per second (0 when it was not measured). The prefill rate is
+// estimated as the prompt over the part of the ttft after the queue wait.
+// Passthrough requests take no slot and teach nothing; they are ignored.
+func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
+	if !l.tracked {
+		return
+	}
+	var s Sample
+	if l.prompt > 0 && ttft > l.Queued {
+		s.PrefillTokS = float64(l.prompt) / (ttft - l.Queued).Seconds()
+	}
+	s.DecodeTokS = decodePerStream
+	l.b.RecordSample(l.Backend, s)
+}
+
 type grant struct {
 	lease *Lease
 	dec   Decision
@@ -91,6 +109,9 @@ type Balancer struct {
 	waiters  []*waiter
 	seq      uint64
 	aff      *affinityCache
+	// signals is the placement signal source, nil without placement.scorers
+	// (the preference-order pick needs no signals).
+	signals Sampler
 
 	// Maintenance lease state (see lease.go). maintWake is replaced (closed
 	// and remade) whenever any lease changes, so waiters can select on it.
@@ -124,6 +145,7 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			AllowDowngrade:   *cfg.Affinity.AllowDowngrade,
 			LongPromptTokens: cfg.LongPrompt.Tokens,
 		},
+		signals: newLlamaSignals(),
 		aff:          newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
 		maintPath:    cfg.Maintenance.Path,
 		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
@@ -132,6 +154,14 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 	}
 	if !*cfg.Affinity.Enabled {
 		b.aff = newAffinityCache(0, 0)
+	}
+	if w := cfg.Placement.Scorers; len(w) > 0 {
+		b.policy.Scorers = &ScorerWeights{
+			PrefixCache: w["prefix_cache"],
+			Queue:       w["queue"],
+			Latency:     w["latency"],
+		}
+		b.policy.AffinityMargin = cfg.Placement.AffinityMargin
 	}
 	for i, bc := range cfg.Backends {
 		b.backends = append(b.backends, newBackend(bc, i))
@@ -405,6 +435,7 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 	}
 	if last > 0 {
 		r.UncachedTokens = max(a.PromptTokens-last, 0)
+		r.CachedTokens = last
 	} else {
 		r.UncachedTokens = a.PromptTokens
 	}
@@ -429,7 +460,21 @@ func (b *Balancer) decideLocked(a Ask, now time.Time) Decision {
 	if a.Passthrough {
 		return b.passthroughLocked(a)
 	}
-	return Decide(b.views(now), b.request(a, now), b.policy)
+	views := b.views(now)
+	r := b.request(a, now)
+	var sig map[string]BackendSignals
+	if b.policy.Scorers != nil {
+		sig = b.signals.Signals(views, r)
+	}
+	return Decide(views, r, b.policy, sig)
+}
+
+// RecordSample folds one finished request's measured rates into the signal
+// source's per-backend history.
+func (b *Balancer) RecordSample(backend string, s Sample) {
+	if b.signals != nil {
+		b.signals.Record(backend, s)
+	}
 }
 
 func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {

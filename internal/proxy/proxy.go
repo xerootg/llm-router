@@ -418,6 +418,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 				ttftDone = true
 				ttft := time.Since(start)
 				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
+				lease.RecordTiming(ttft, 0)
 				rl.add("ttft_ms", ttft.Milliseconds())
 			}
 			if streamed && events.feed(buf[:k]) > 0 {
@@ -442,6 +443,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			if streamed {
 				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
+					lease.RecordTiming(0, tokPerSec)
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				}
 			}

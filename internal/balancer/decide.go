@@ -32,6 +32,7 @@ const (
 	ReasonSpill       = "spill"         // a more preferred healthy backend was full or at its cap
 	ReasonFailover    = "failover"      // every more preferred backend is down
 	ReasonPassthrough = "passthrough"   // a request that does not take a slot
+	ReasonScored      = "scored"        // the placement scorers picked the best-scoring backend
 	ReasonAllBusy     = "all_busy"      // queue: no healthy backend has room, or none is below its cap
 	ReasonNoHealthy   = "no_healthy"    // queue: no backend is healthy
 	ReasonTooLarge    = "too_large"     // reject: larger than any backend's slots
@@ -80,6 +81,10 @@ type Request struct {
 	UncachedTokens int
 	// Exclude lists backends that already refused this request's connection.
 	Exclude map[string]bool
+	// CachedTokens is how many prompt tokens the affinity backend's cache
+	// plausibly holds (its last request's prompt estimate, 0 without a live
+	// affinity entry). The prefix-cache scorer weighs it.
+	CachedTokens int
 }
 
 // Decision is the routing outcome.
@@ -102,11 +107,18 @@ type Policy struct {
 	// disables the rule (the config default is 16000, so a config can only turn
 	// the rule off by removing the fast_prefill flags).
 	LongPromptTokens int
+	// Scorers enables the weighted placement path for non-priority requests
+	// (filter, score, pick) when non-nil; nil keeps the preference-order pick.
+	Scorers *ScorerWeights
+	// AffinityMargin is how much better a non-affinity candidate must score
+	// before a request leaves its affinity backend (only read with Scorers).
+	AffinityMargin float64
 }
 
 // Decide picks a backend for r. Views are in preference order. It is a pure
-// function: all state comes in through views.
-func Decide(views []View, r Request, p Policy) Decision {
+// function: all state comes in through views and signals. A nil signals map
+// scores nothing and keeps the preference-order pick.
+func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) Decision {
 	// The largest slot anywhere decides whether the request can ever run.
 	maxAll, known := 0, true
 	for _, v := range views {
@@ -164,14 +176,36 @@ func Decide(views []View, r Request, p Policy) Decision {
 		return Decision{Action: Queue, Index: -1, Reason: ReasonPriorityFit}
 	}
 
+	// The weighted placement path: filter the backends that can hold the
+	// request now, score them, and pick the best, keeping the conversation on
+	// its affinity backend unless a rival beats it by more than the margin.
+	// When nothing fits, the affinity and queue rules below decide, exactly as
+	// in the preference-order path.
+	if p.Scorers != nil && sig != nil {
+		var candidates []int
+		for i, v := range views {
+			if usable(v) && fits(v, need) {
+				candidates = append(candidates, i)
+			}
+		}
+		if len(candidates) > 0 {
+			i, affWon := Pick(views, r, need, candidates, sig, *p.Scorers, p.AffinityMargin)
+			if affWon {
+				return route(i, ReasonAffinity)
+			}
+			return route(i, ReasonScored)
+		}
+	}
+
 	// A large uncached prompt is worth reading at the fast backend's prefill
 	// speed: prefer it while it has a fitting free slot, even when the
 	// conversation's cache sits elsewhere (the move re-reads the prompt once and
 	// then its cache is there). A request with little or no cached prefix keeps
 	// the normal order, and so does everything when the fast backend is full.
 	// When the affinity backend is itself fast and fits, it wins: its cache
-	// already holds the prefix.
-	if p.LongPromptTokens > 0 && r.UncachedTokens >= p.LongPromptTokens {
+	// already holds the prefix. The weighted placement path replaces this rule
+	// with its latency scorer.
+	if p.Scorers == nil && p.LongPromptTokens > 0 && r.UncachedTokens >= p.LongPromptTokens {
 		pick := -1
 		for i, v := range views {
 			if v.FastPrefill && usable(v) && fits(v, need) {

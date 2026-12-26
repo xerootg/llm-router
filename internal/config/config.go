@@ -67,6 +67,7 @@ type Config struct {
 	Queue       Queue       `yaml:"queue"`
 	Affinity    Affinity    `yaml:"affinity"`
 	LongPrompt  LongPrompt  `yaml:"long_prompt"`
+	Placement   Placement   `yaml:"placement"`
 	Maintenance Maintenance `yaml:"maintenance"`
 	Timeouts    Timeouts    `yaml:"timeouts"`
 	Shutdown    Shutdown    `yaml:"shutdown"`
@@ -133,6 +134,30 @@ type LongPrompt struct {
 	// is 16000. The rule only fires when some backend sets fast_prefill; remove
 	// those flags (or raise this) to turn it off.
 	Tokens int `yaml:"tokens"`
+}
+
+// Placement configures how a non-priority request is placed once the backends
+// that can hold it are known: the candidate set is filtered by capacity, each
+// candidate is scored with weighted scorers, and the best score wins. An empty
+// Placement keeps the plain preference-order pick (the first backend with
+// room), and with it the exact routing behaviour this router has always had.
+type Placement struct {
+	// Scorers maps scorer name to weight. All weights must be positive; the
+	// score is the weighted average over the configured scorers. Known scorers:
+	//
+	//   prefix_cache — how much of this request's prompt the backend's prompt
+	//     cache plausibly holds already (from prompt-cache affinity).
+	//   queue — the backend's live capacity picture: free slots against busy
+	//     ones.
+	//   latency — the predicted time to first token plus decode time, from the
+	//     prefill and decode rates the router has observed at that backend
+	//     (0 while nothing has been observed there yet).
+	Scorers map[string]float64 `yaml:"scorers"`
+	// AffinityMargin is how much better a non-affinity candidate's score must
+	// be (as a fraction of the full score range) before a request leaves the
+	// backend whose cache holds its conversation prefix. 0 moves on any tie or
+	// better; the default is 0.05. Only read when scorers are configured.
+	AffinityMargin float64 `yaml:"affinity_margin"`
 }
 
 // Timeouts for the proxy.
@@ -359,6 +384,13 @@ func (c *Config) applyDefaults() {
 	if c.LongPrompt.Tokens == 0 {
 		c.LongPrompt.Tokens = 16000
 	}
+	if c.Placement.Scorers != nil && len(c.Placement.Scorers) == 0 {
+		// An explicitly empty scorers map means the same as an absent section.
+		c.Placement.Scorers = nil
+	}
+	if c.Placement.Scorers != nil && c.Placement.AffinityMargin == 0 {
+		c.Placement.AffinityMargin = 0.05
+	}
 	if c.Maintenance.MaxTTL == 0 {
 		c.Maintenance.MaxTTL = Duration(4 * time.Hour)
 	}
@@ -484,6 +516,18 @@ func (c *Config) validate() error {
 	}
 	if c.LongPrompt.Tokens < 0 {
 		errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
+	}
+	known := map[string]bool{"prefix_cache": true, "queue": true, "latency": true}
+	for name, w := range c.Placement.Scorers {
+		if !known[name] {
+			errs = append(errs, fmt.Errorf("placement.scorers: unknown scorer %q (known: prefix_cache, queue, latency)", name))
+		}
+		if w <= 0 {
+			errs = append(errs, fmt.Errorf("placement.scorers: weight for %q must be > 0", name))
+		}
+	}
+	if c.Placement.AffinityMargin < 0 || c.Placement.AffinityMargin > 1 {
+		errs = append(errs, errors.New("placement.affinity_margin must be in [0, 1]"))
 	}
 	if c.Maintenance.MaxTTL < 0 {
 		errs = append(errs, errors.New("maintenance.max_ttl must not be negative"))

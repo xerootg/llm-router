@@ -302,7 +302,7 @@ backends:
 	if len(v.Free) != 4 || v.Free[3] != 200_000 {
 		t.Fatalf("free after unseen lease: %v", v.Free)
 	}
-	if d := Decide([]View{v}, Request{PromptTokens: 300_000, NeedTokens: 300_000}, b.policy); d.Action != Queue {
+	if d := Decide([]View{v}, Request{PromptTokens: 300_000, NeedTokens: 300_000}, b.policy, nil); d.Action != Queue {
 		t.Fatalf("second large request: %v, want queue", d.Action)
 	}
 	// A later poll shows the slot busy; the lease is no longer double counted.
