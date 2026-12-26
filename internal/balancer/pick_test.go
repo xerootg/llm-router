@@ -13,7 +13,7 @@ func pickViews() []View {
 }
 
 func TestPickEmptyCandidates(t *testing.T) {
-	i, affWon := Pick(pickViews(), Request{}, 100, nil, nil, ScorerWeights{Queue: 1}, 0.05)
+	i, affWon := Pick(pickViews(), Request{}, nil, nil, ScorerWeights{Queue: 1}, 0.05)
 	if i != -1 || affWon {
 		t.Fatalf("empty candidates: got (%d, %v), want (-1, false)", i, affWon)
 	}
@@ -151,7 +151,7 @@ func TestPick(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			candidates := []int{0, 1}
-			i, affWon := Pick(views, tc.req, 9000, candidates, tc.sig, tc.w, tc.margin)
+			i, affWon := Pick(views, tc.req, candidates, tc.sig, tc.w, tc.margin)
 			if views[i].Name != tc.want || affWon != tc.wantAff {
 				t.Fatalf("got (%s, %v), want (%s, %v)", views[i].Name, affWon, tc.want, tc.wantAff)
 			}

@@ -25,14 +25,13 @@ type scoredCandidate struct {
 // Pick runs the placement decision over the filtered candidate set: score each
 // candidate with the weighted scorers, keep the conversation on its affinity
 // backend unless a rival beats it by more than the margin, and return the
-// winner's index in views. need is the context the request wants; it has
-// already been filtered on, so every view in candidates fits — candidates
-// carries the indexes into views.
+// winner's index in views. candidates carries the indexes into views; it has
+// already been filtered on capacity, so every view in it fits the request.
 //
 // The returned bool reports whether the affinity safeguard chose the winner.
 // Pick never returns an index that is not in candidates, and -1 only when
 // candidates is empty.
-func Pick(views []View, r Request, need int, candidates []int, sig map[string]BackendSignals, w ScorerWeights, margin float64) (int, bool) {
+func Pick(views []View, r Request, candidates []int, sig map[string]BackendSignals, w ScorerWeights, margin float64) (int, bool) {
 	if len(candidates) == 0 {
 		return -1, false
 	}

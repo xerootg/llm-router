@@ -189,7 +189,7 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 			}
 		}
 		if len(candidates) > 0 {
-			i, affWon := Pick(views, r, need, candidates, sig, *p.Scorers, p.AffinityMargin)
+			i, affWon := Pick(views, r, candidates, sig, *p.Scorers, p.AffinityMargin)
 			if affWon {
 				return route(i, ReasonAffinity)
 			}
