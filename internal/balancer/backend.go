@@ -40,6 +40,10 @@ type backend struct {
 	snap         *snapshot
 	pollErr      string
 	leases       map[uint64]*Lease
+	// signalsAt is when the backend's signals body was last stored; zero
+	// while no fresh body is held (never polled, poll failing). Guarded by
+	// the balancer lock.
+	signalsAt time.Time
 	// maint is the backend's maintenance lease, nil while it serves normally.
 	maint *maintRecord
 	// passthrough counts the in-flight requests that take no slot (they are
@@ -229,6 +233,38 @@ func (b *backend) endpoint(path string) string {
 	return u.String()
 }
 
+// signalsPath is the scheduler-signals endpoint of the fwe contract; the
+// contract fixes the path, so it is not configurable.
+const signalsPath = "/fwe/v1/signals"
+
+// pollSignals fetches the backend's scheduler-signals body verbatim. The
+// reader decides what the body says (fwesignals.Credit and fwesignals.Rates);
+// a poll here only moves bytes and refuses anything but a 200.
+func (b *backend) pollSignals(ctx context.Context, client *http.Client) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.cfg.Capacity.PollTimeout.D())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.endpoint(signalsPath), nil)
+	if err != nil {
+		return nil, err
+	}
+	if b.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.cfg.APIKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("signals status %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
 // checkHealth performs one health check.
 func (b *backend) checkHealth(ctx context.Context, client *http.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.Health.Timeout.D())
@@ -241,7 +277,7 @@ func (b *backend) checkHealth(ctx context.Context, client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health status %d", resp.StatusCode)
@@ -264,7 +300,7 @@ func (b *backend) pollSlots(ctx context.Context, client *http.Client) ([]slotInf
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err

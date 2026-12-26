@@ -149,15 +149,42 @@ about. Known scorers:
 - `prefix_cache` — how much of this request's prompt the backend's prompt cache plausibly holds
   already. llama-server publishes no cache state, so this comes from prompt-cache affinity: the
   backend that served the conversation last is credited with its last request's prompt estimate,
-  everything else with 0.
+  everything else with 0. A backend with `signals: fwe` (below) is credited from the engine's own
+  report instead.
 - `queue` — the live capacity picture: free slots against busy ones.
 - `latency` — the predicted time to a finished answer, from the prefill and decode rates the router
   has observed at that backend (an EWMA over its own measurements of finished requests, fed by
   response timing). Unmeasured rates contribute nothing rather than a guess, so a backend the router
-  has never seen scores as if instant until the first measurement lands.
+  has never seen scores as if instant until the first measurement lands. A backend with
+  `signals: fwe` reports engine-measured rates instead; the router does not mix in its own samples
+  for those backends.
 
 `placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
 leaves the backend whose cache holds its conversation prefix.
+
+### fwe signals (`signals: fwe`)
+
+A backend with `signals: fwe` polls `GET /fwe/v1/signals` (the fwe scheduler-signals contract,
+schema version 3) every `capacity.poll_interval`. The engine publishes, per slot, the hash chain of
+the conversation it holds and how many of its prompt tokens are cache-resident. The router hashes
+the request body the same way (BLAKE3 over the RFC 8785 canonical JSON of the parsed messages and
+tools, seeded by the thinking-control settings), so a chain match means the engine will really
+reuse those tokens. Credit is only given when a slot's whole published hash sequence is a prefix of
+the request's chain and the slot reports `reuse: full_resident_prefix`, and never more than the
+slot's `cached_tokens`; a busy slot, a draining engine, a request with thinking preservation off, a
+non-canonical number in the request text, or any unknown field earns nothing. The same body
+supplies engine-measured prefill and decode rates for the `latency` scorer.
+
+While the signals poll fails, the backend keeps no signals at all: no cache credit and no rates,
+until the next successful poll. `signals_age_ms` in `/status` shows how old the last successful
+poll is (fwe backends only).
+
+`placement.signals_salt_env` optionally names an env var holding a fleet-wide salt shared with the
+engines' signal publishing; with it set, request chains are hashed with that salt keyed, matching
+engines configured with the same salt. The env var must resolve to a non-blank value when any
+backend sets `signals: fwe` (the router refuses to start otherwise), and every backend with
+`signals: fwe` requires `placement.scorers` to be configured — the signals feed the scorers and
+nothing else.
 
 ## Admin port
 
@@ -166,7 +193,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |

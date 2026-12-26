@@ -34,6 +34,11 @@ type Ask struct {
 	// Passthrough requests take no slot: they go to the most preferred healthy backend.
 	Passthrough bool
 	Exclude     map[string]bool
+	// Chain is the request's fwe prefix chain (one hash per chain element,
+	// nil without a chain), computed once from the raw request body by the
+	// caller when an fwe signal source is in the fleet. It rides along so a
+	// queued request keeps the chain of the body it was admitted with.
+	Chain []string
 }
 
 // Lease is a granted backend for one request. Release it when the response ends.
@@ -112,6 +117,9 @@ type Balancer struct {
 	// signals is the placement signal source, nil without placement.scorers
 	// (the preference-order pick needs no signals).
 	signals Sampler
+	// fwe is the signals source when any backend publishes the fwe
+	// scheduler-signals contract; its poll loops run from Run. nil otherwise.
+	fwe *fweSignals
 
 	// Maintenance lease state (see lease.go). maintWake is replaced (closed
 	// and remade) whenever any lease changes, so waiters can select on it.
@@ -120,13 +128,14 @@ type Balancer struct {
 	maintMinFree int
 	maintWake    chan struct{}
 
-	mRouted      *metrics.Vec
-	mRejected    *metrics.Vec
-	mWaitSeconds *metrics.Histogram
-	mQueued      *metrics.Vec
-	mTransitions *metrics.Vec
-	mPollErrors  *metrics.Vec
-	mCheckErrors *metrics.Vec
+	mRouted        *metrics.Vec
+	mRejected      *metrics.Vec
+	mWaitSeconds   *metrics.Histogram
+	mQueued        *metrics.Vec
+	mTransitions   *metrics.Vec
+	mPollErrors    *metrics.Vec
+	mSignalsErrors *metrics.Vec
+	mCheckErrors   *metrics.Vec
 }
 
 // New builds a balancer. Call Run to start health checks and polling.
@@ -161,7 +170,18 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			Latency:     w["latency"],
 		}
 		b.policy.AffinityMargin = cfg.Placement.AffinityMargin
-		b.signals = newLlamaSignals()
+		var fwe []string
+		for _, bc := range cfg.Backends {
+			if bc.Signals == "fwe" {
+				fwe = append(fwe, bc.Name)
+			}
+		}
+		if len(fwe) > 0 {
+			b.fwe = newFweSignals(fwe)
+			b.signals = b.fwe
+		} else {
+			b.signals = newLlamaSignals()
+		}
 	}
 	for i, bc := range cfg.Backends {
 		b.backends = append(b.backends, newBackend(bc, i))
@@ -181,6 +201,7 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 		[]float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600}, "reason")
 	b.mTransitions = reg.Counter("llm_router_health_transitions_total", "Backend health state changes.", "backend", "state")
 	b.mPollErrors = reg.Counter("llm_router_slots_poll_errors_total", "Failed /slots polls.", "backend")
+	b.mSignalsErrors = reg.Counter("llm_router_signals_poll_errors_total", "Failed scheduler-signals polls.", "backend")
 	b.mCheckErrors = reg.Counter("llm_router_health_check_failures_total", "Failed health checks.", "backend")
 
 	each := func(fn func(be *backend, now time.Time, emit func(float64, ...string))) func(func(float64, ...string)) {
@@ -296,6 +317,10 @@ func (b *Balancer) Run(ctx context.Context) {
 		wg.Add(2)
 		go func() { defer wg.Done(); b.healthLoop(ctx, be) }()
 		go func() { defer wg.Done(); b.pollLoop(ctx, be) }()
+		if be.cfg.Signals == "fwe" {
+			wg.Add(1)
+			go func() { defer wg.Done(); b.signalsLoop(ctx, be) }()
+		}
 	}
 	// Staleness changes the capacity picture without an event; re-run the queue now and then.
 	wg.Add(1)
@@ -412,6 +437,53 @@ func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
 	}
 }
 
+// signalsLoop polls one fwe backend's scheduler-signals endpoint. It runs
+// beside the /slots poll with the same interval (the contract's cache state is
+// its own freshness domain and does not depend on /slots being enabled): a
+// poll that fails drops the backend's body, so the backend earns no cache
+// credit while it does not answer, and a success wakes the queue in case a
+// waiting request now fits on the credit the body reports.
+func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
+	interval := be.cfg.Capacity.PollInterval.D()
+	failures := 0
+	for {
+		body, err := be.pollSignals(ctx, b.client)
+		if ctx.Err() != nil {
+			return
+		}
+		b.mu.Lock()
+		if err != nil {
+			failures++
+			b.fwe.drop(be.cfg.Name)
+			be.signalsAt = time.Time{}
+			b.mSignalsErrors.Inc(be.cfg.Name)
+			if failures == 1 {
+				b.log.Warn("signals poll failing, backend earns no fwe cache credit while it lasts",
+					"backend", be.cfg.Name, "error", err)
+			}
+		} else {
+			if failures > 0 {
+				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
+			}
+			failures = 0
+			b.fwe.store(be.cfg.Name, body)
+			be.signalsAt = b.now()
+			b.dispatchLocked()
+		}
+		b.mu.Unlock()
+
+		wait := interval
+		if failures > 0 {
+			wait = min(interval<<min(failures, 5), 30*time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (b *Balancer) views(now time.Time) []View {
 	vs := make([]View, len(b.backends))
 	for i, be := range b.backends {
@@ -432,6 +504,7 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 		Priority:     a.Priority,
 		Affinity:     be,
 		Exclude:      a.Exclude,
+		Chain:        a.Chain,
 	}
 	if last > 0 {
 		r.UncachedTokens = max(a.PromptTokens-last, 0)
@@ -664,6 +737,10 @@ type BackendStatus struct {
 	RouterInflight int        `json:"router_inflight"`
 	// Lease is the backend's maintenance lease, nil (absent) when it has none.
 	Lease *LeaseInfo `json:"lease,omitempty"`
+	// SignalsAgeMS is how long ago the backend's scheduler-signals body was
+	// last stored (absent while none is held: not polled yet, or the poll is
+	// failing and the stale body was dropped).
+	SignalsAgeMS int64 `json:"signals_age_ms,omitempty"`
 }
 
 // Status is the /status page.
@@ -707,6 +784,9 @@ func (b *Balancer) Status() Status {
 		if be.maint != nil {
 			li := be.leaseInfo()
 			bs.Lease = &li
+		}
+		if !be.signalsAt.IsZero() {
+			bs.SignalsAgeMS = now.Sub(be.signalsAt).Milliseconds()
 		}
 		s.Backends = append(s.Backends, bs)
 	}

@@ -47,6 +47,10 @@ type fakeLlama struct {
 	// streamGap apart, instead of the two gated ones.
 	streamEvents atomic.Int32
 	streamGap    time.Duration
+	// signalsBody, when set, is answered on the fwe scheduler-signals
+	// endpoint; signalsFail answers that endpoint with a 500 instead.
+	signalsBody atomic.Value
+	signalsFail atomic.Bool
 
 	mu       sync.Mutex
 	gate     chan struct{}
@@ -75,6 +79,18 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 			out = append(out, map[string]any{"id": i, "n_ctx": c, "is_processing": i < busy})
 		}
 		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("GET /fwe/v1/signals", func(w http.ResponseWriter, _ *http.Request) {
+		if f.signalsFail.Load() {
+			http.Error(w, `{"error":"signals unavailable"}`, http.StatusInternalServerError)
+			return
+		}
+		body, _ := f.signalsBody.Load().([]byte)
+		if body == nil {
+			http.Error(w, `{"error":"no signals"}`, http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(body)
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		f.active.Add(1)
@@ -276,7 +292,7 @@ func TestStreamingIsNotBuffered(t *testing.T) {
 	a := newFake(t, "a", 100000, 100000, 100000)
 	r := newRig(t, "", a.srv.URL)
 	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 || resp.Header.Get("X-LLM-Router-Backend") != "b0" || resp.Header.Get("X-LLM-Router-Reason") != "preferred" {
 		t.Fatalf("status %d headers %v", resp.StatusCode, resp.Header)
 	}
@@ -302,7 +318,7 @@ func TestBrokenStreamLogsUpstreamStatus(t *testing.T) {
 	r := newRig(t, "", a.srv.URL)
 	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
 	_, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	var line map[string]any
 	eventually(t, func() bool {
 		for _, l := range strings.Split(r.logs.String(), "\n") {
@@ -325,7 +341,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 	br := bufio.NewReader(resp.Body)
 	readEvent(t, br)
 	cancel()
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	select {
 	case <-a.canceled:
 	case <-time.After(3 * time.Second):
@@ -341,28 +357,28 @@ func TestSpillPriorityAndQueue(t *testing.T) {
 	r := newRig(t, "", a.srv.URL, b.srv.URL)
 
 	first := chat(context.Background(), t, r.url, userKey, true, "one")
-	defer first.Body.Close()
+	defer func() { _ = first.Body.Close() }()
 	readEvent(t, bufio.NewReader(first.Body))
 	if got := first.Header.Get("X-LLM-Router-Backend"); got != "b0" {
 		t.Fatalf("first went to %s", got)
 	}
 	second := chat(context.Background(), t, r.url, userKey, false, "two")
-	io.Copy(io.Discard, second.Body)
-	second.Body.Close()
+	_, _ = io.Copy(io.Discard, second.Body)
+	_ = second.Body.Close()
 	if got := second.Header.Get("X-LLM-Router-Backend") + "/" + second.Header.Get("X-LLM-Router-Reason"); got != "b1/spill" {
 		t.Fatalf("second: %s, want b1/spill", got)
 	}
 	// A priority key is never spilled while b0 is healthy.
 	vip := chat(context.Background(), t, r.url, vipKey, false, "vip")
-	io.Copy(io.Discard, vip.Body)
-	vip.Body.Close()
+	_, _ = io.Copy(io.Discard, vip.Body)
+	_ = vip.Body.Close()
 	if got := vip.Header.Get("X-LLM-Router-Backend") + "/" + vip.Header.Get("X-LLM-Router-Reason"); got != "b0/priority" {
 		t.Fatalf("vip: %s, want b0/priority", got)
 	}
 
 	// Fill b1 as well, then a third normal request queues until b0's stream ends.
 	hold := chat(context.Background(), t, r.url, userKey, true, "hold")
-	defer hold.Body.Close()
+	defer func() { _ = hold.Body.Close() }()
 	readEvent(t, bufio.NewReader(hold.Body))
 	if got := hold.Header.Get("X-LLM-Router-Backend"); got != "b1" {
 		t.Fatalf("hold went to %s", got)
@@ -371,11 +387,11 @@ func TestSpillPriorityAndQueue(t *testing.T) {
 	go func() { got <- chat(context.Background(), t, r.url, userKey, false, "queued") }()
 	eventually(t, func() bool { return r.bal.Status().QueueNormal == 1 })
 	a.open()
-	io.Copy(io.Discard, first.Body)
+	_, _ = io.Copy(io.Discard, first.Body)
 	select {
 	case q := <-got:
-		io.Copy(io.Discard, q.Body)
-		q.Body.Close()
+		_, _ = io.Copy(io.Discard, q.Body)
+		_ = q.Body.Close()
 		if q.StatusCode != 200 || q.Header.Get("X-LLM-Router-Backend") != "b0" {
 			t.Fatalf("queued request: %d via %s", q.StatusCode, q.Header.Get("X-LLM-Router-Backend"))
 		}
@@ -419,8 +435,8 @@ func TestConnectRefusedGoesToNextBackend(t *testing.T) {
 		t.Fatal("b0 should still count as healthy")
 	}
 	resp := chat(context.Background(), t, r.url, userKey, false, "x")
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); resp.StatusCode != 200 || got != "b1/failover" {
 		t.Fatalf("status %d via %s, want 200 via b1/failover", resp.StatusCode, got)
 	}
@@ -438,8 +454,8 @@ func TestHealthFailoverAndTooLarge(t *testing.T) {
 	a.healthy.Store(false)
 	eventually(t, func() bool { return !r.bal.Status().Backends[0].Healthy })
 	resp := chat(context.Background(), t, r.url, userKey, false, "x")
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/failover" {
 		t.Fatalf("got %s, want b1/failover", got)
 	}
@@ -447,7 +463,7 @@ func TestHealthFailoverAndTooLarge(t *testing.T) {
 	eventually(t, func() bool { return r.bal.Status().Backends[0].Healthy })
 
 	big := chat(context.Background(), t, r.url, userKey, false, strings.Repeat("w", 600_000))
-	defer big.Body.Close()
+	defer func() { _ = big.Body.Close() }()
 	var e struct {
 		Error struct{ Code string } `json:"error"`
 	}
@@ -465,13 +481,13 @@ func TestPassthroughAndAffinity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("X-LLM-Router-Reason") != "passthrough" {
 		t.Fatalf("passthrough: %d %s", resp.StatusCode, resp.Header.Get("X-LLM-Router-Reason"))
 	}
 	c := chat(context.Background(), t, r.url, userKey, false, "remember me")
-	io.Copy(io.Discard, c.Body)
-	c.Body.Close()
+	_, _ = io.Copy(io.Discard, c.Body)
+	_ = c.Body.Close()
 	if r.bal.Status().AffinityEntries != 1 {
 		t.Fatal("affinity not recorded")
 	}
@@ -538,7 +554,7 @@ func TestTTFTRecorded(t *testing.T) {
 	if _, err := c.Body.Read(buf); err != nil {
 		t.Fatal(err)
 	}
-	c.Body.Close()
+	_ = c.Body.Close()
 	text := renderMetrics(t, r.reg)
 	if got := sample(t, text, "llm_router_ttft_seconds_count", map[string]string{"backend": "b0"}); got != 1 {
 		t.Fatalf("ttft count %v, want 1", got)
@@ -555,8 +571,8 @@ func TestTTFTNotRecordedOnFailure(t *testing.T) {
 	// the request would queue to a timeout (503) instead of testing the dial.
 	r := newRigHealth(t, "", "{interval: 1h, timeout: 200ms, fall: 3, rise: 2}", "http://127.0.0.1:1")
 	c := chat(context.Background(), t, r.url, userKey, false, "hi")
-	io.Copy(io.Discard, c.Body)
-	c.Body.Close()
+	_, _ = io.Copy(io.Discard, c.Body)
+	_ = c.Body.Close()
 	if c.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status %d, want 502", c.StatusCode)
 	}
@@ -579,8 +595,8 @@ func TestTTFTNotRecordedOnErrorStatus(t *testing.T) {
 	// The backend answers 500 with a body: the router forwards it, and the
 	// body bytes must not count as a first token.
 	resp := chat(context.Background(), t, r.url, userKey, false, "hi")
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("status %d, want the backend's 500", resp.StatusCode)
 	}
@@ -649,8 +665,8 @@ func TestLongPromptRouting(t *testing.T) {
 	// no affinity yet: fast backend (the second choice) with reason long_prompt.
 	big := strings.Repeat("w", 6000)
 	resp := chat(context.Background(), t, srv.URL, userKey, false, big)
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/long_prompt" {
 		t.Fatalf("big prompt: %s, want b1/long_prompt", got)
 	}
@@ -658,16 +674,16 @@ func TestLongPromptRouting(t *testing.T) {
 	// Same conversation again (the key is the first message, and the estimate
 	// did not grow): below the threshold, stays on the fast backend by affinity.
 	resp = chat(context.Background(), t, srv.URL, userKey, false, big)
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b1/affinity" {
 		t.Fatalf("continuation: %s, want b1/affinity", got)
 	}
 
 	// A different conversation with a tiny prompt: normal order (b0).
 	resp = chat(context.Background(), t, srv.URL, userKey, false, "hi")
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if got := resp.Header.Get("X-LLM-Router-Backend") + "/" + resp.Header.Get("X-LLM-Router-Reason"); got != "b0/preferred" {
 		t.Fatalf("small prompt: %s, want b0/preferred", got)
 	}
@@ -697,8 +713,8 @@ func TestDecodeSpeedRecorded(t *testing.T) {
 	a.streamGap = 2 * time.Millisecond
 	r := newRig(t, "", a.srv.URL)
 	resp := chat(context.Background(), t, r.url, userKey, true, "hi")
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	b := map[string]string{"backend": "b0"}
 	text := renderMetrics(t, r.reg)
 	if got := sample(t, text, "llm_router_decode_tokens_per_second_count", b); got != 1 {
@@ -722,11 +738,11 @@ func TestDecodeSpeedNotRecorded(t *testing.T) {
 	c := chat(context.Background(), t, r.url, userKey, true, "hi")
 	readEvent(t, bufio.NewReader(c.Body))
 	a.open()
-	io.Copy(io.Discard, c.Body)
-	c.Body.Close()
+	_, _ = io.Copy(io.Discard, c.Body)
+	_ = c.Body.Close()
 	plain := chat(context.Background(), t, r.url, userKey, false, "hi")
-	io.Copy(io.Discard, plain.Body)
-	plain.Body.Close()
+	_, _ = io.Copy(io.Discard, plain.Body)
+	_ = plain.Body.Close()
 	for line := range strings.SplitSeq(renderMetrics(t, r.reg), "\n") {
 		if strings.HasPrefix(line, "llm_router_decode_tokens_per_second_count{") {
 			t.Fatalf("unexpected decode speed series: %s", line)

@@ -160,6 +160,15 @@ type Placement struct {
 	// value such as 0.001 to move on almost any better score. Only read when
 	// scorers are configured.
 	AffinityMargin float64 `yaml:"affinity_margin"`
+	// SignalsSaltEnv names the environment variable holding the fleet salt for
+	// the fwe signal source (§Fleet salt of the scheduler-signals contract).
+	// The salt is trimmed; an unset variable or one that is blank after
+	// trimming refuses to start, because a router that salts differently from
+	// the servers would match no cache ever. Leave the field unset for
+	// unsalted fleets.
+	SignalsSaltEnv string `yaml:"signals_salt_env"`
+	// SignalsSalt is the trimmed fleet salt, resolved from SignalsSaltEnv.
+	SignalsSalt string `yaml:"-"`
 }
 
 // Timeouts for the proxy.
@@ -245,9 +254,16 @@ type Backend struct {
 	// down the list that has room, or waits. 0, the default, leaves that to
 	// the free slots. A conversation already there keeps its place, and
 	// priority clients are never held back.
-	MaxBusySlots int      `yaml:"max_busy_slots"`
-	Health       Health   `yaml:"health"`
-	Capacity     Capacity `yaml:"capacity"`
+	MaxBusySlots int `yaml:"max_busy_slots"`
+	// Signals selects the scheduler-signals source this backend publishes:
+	// "fwe" polls GET /fwe/v1/signals (the fwe engine's contract, schema
+	// version 3) for prompt-cache prefixes and measured rates. Empty, the
+	// default, means the backend publishes no signals and the router estimates
+	// them as it does without the contract. A backend that cannot answer the
+	// signals request earns no cache credit from it.
+	Signals  string   `yaml:"signals"`
+	Health   Health   `yaml:"health"`
+	Capacity Capacity `yaml:"capacity"`
 
 	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
 	APIKey string `yaml:"-"`
@@ -531,6 +547,19 @@ func (c *Config) validate() error {
 	if c.Placement.AffinityMargin < 0 || c.Placement.AffinityMargin > 1 {
 		errs = append(errs, errors.New("placement.affinity_margin must be in [0, 1]"))
 	}
+	wantScorers := false
+	for i := range c.Backends {
+		switch c.Backends[i].Signals {
+		case "":
+		case "fwe":
+			wantScorers = true
+		default:
+			errs = append(errs, fmt.Errorf("backends[%d] %q: signals must be \"fwe\" or empty", i, c.Backends[i].Name))
+		}
+	}
+	if wantScorers && len(c.Placement.Scorers) == 0 {
+		errs = append(errs, errors.New(`a backend with signals: fwe needs placement.scorers: the signals feed the scorers and nothing else`))
+	}
 	if c.Maintenance.MaxTTL < 0 {
 		errs = append(errs, errors.New("maintenance.max_ttl must not be negative"))
 	}
@@ -566,6 +595,13 @@ func (c *Config) resolve(getenv func(string) string) error {
 				return fmt.Errorf("backend %q: environment variable %s is empty", b.Name, b.APIKeyEnv)
 			}
 		}
+	}
+	if c.Placement.SignalsSaltEnv != "" {
+		salt := strings.TrimSpace(getenv(c.Placement.SignalsSaltEnv))
+		if salt == "" {
+			return fmt.Errorf("signals_salt_env: environment variable %s is empty", c.Placement.SignalsSaltEnv)
+		}
+		c.Placement.SignalsSalt = salt
 	}
 	return nil
 }

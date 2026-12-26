@@ -85,6 +85,11 @@ type Request struct {
 	// plausibly holds (its last request's prompt estimate, 0 without a live
 	// affinity entry). The prefix-cache scorer weighs it.
 	CachedTokens int
+	// Chain is the request's fwe prefix chain (§Prefix chain of the
+	// scheduler-signals contract): one hash per chain element, nil when the
+	// request has no chain. Only the fwe signal source reads it, to match the
+	// prefixes the backends report; nil earns no fwe cache credit.
+	Chain []string
 }
 
 // Decision is the routing outcome.

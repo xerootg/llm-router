@@ -23,6 +23,7 @@ import (
 	"github.com/xerootg/llm-router/internal/balancer"
 	"github.com/xerootg/llm-router/internal/config"
 	"github.com/xerootg/llm-router/internal/estimate"
+	"github.com/xerootg/llm-router/internal/fwesignals"
 	"github.com/xerootg/llm-router/internal/metrics"
 )
 
@@ -34,6 +35,12 @@ type Proxy struct {
 	transport http.RoundTripper
 	clients   map[string]config.Client
 	params    estimate.Params
+	// chain marks that an fwe signal source is in the fleet: slot requests
+	// get their prefix chain computed from the raw body once, here, and the
+	// chain rides on the ask. chainSalt is the fleet salt ("" for an unsalted
+	// fleet).
+	chain     bool
+	chainSalt string
 
 	mResponses *metrics.Vec
 	mUpstream  *metrics.Vec
@@ -76,10 +83,19 @@ func decodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool)
 // New builds the proxy. clients maps hex SHA-256 of API keys to clients.
 func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.Client, log *slog.Logger, reg *metrics.Registry) *Proxy {
 	dialer := &net.Dialer{Timeout: cfg.Timeouts.Connect.D(), KeepAlive: 30 * time.Second}
+	chain := false
+	for i := range cfg.Backends {
+		if cfg.Backends[i].Signals == "fwe" {
+			chain = len(cfg.Placement.Scorers) > 0
+			break
+		}
+	}
 	return &Proxy{
-		cfg: cfg,
-		bal: bal,
-		log: log,
+		cfg:       cfg,
+		bal:       bal,
+		log:       log,
+		chain:     chain,
+		chainSalt: cfg.Placement.SignalsSalt,
 		transport: &http.Transport{
 			Proxy:               nil,
 			DialContext:         dialer.DialContext,
@@ -209,6 +225,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ask.PromptTokens = info.PromptTokens
 		ask.NeedTokens = info.PromptTokens + info.OutputTokens
 		ask.ConversationKey = info.ConversationKey
+		if p.chain {
+			// The chain hashes the body exactly as the client sent it, once
+			// per request; a queued request keeps the chain of the body it
+			// arrived with. A body without a chain yields nil and earns no
+			// fwe cache credit.
+			ask.Chain = fwesignals.Chain(body, p.chainSalt)
+		}
 		rl.add("prompt_tokens_est", info.PromptTokens, "output_tokens", info.OutputTokens, "stream", info.Stream)
 		if info.Images > 0 {
 			rl.add("images", info.Images)
@@ -385,7 +408,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			return http.StatusBadGateway, false
 		}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	h := w.Header()
 	for k, vs := range resp.Header {
