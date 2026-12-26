@@ -126,7 +126,8 @@ func leaseRig(t *testing.T, yaml string) (proxyURL, adminURL string) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(5 * time.Second):
 			t.Error("run did not stop")
 		}
@@ -142,7 +143,7 @@ func streamChat(t *testing.T, proxyURL, content string) (*http.Response, *bufio.
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { resp.Body.Close() })
+	t.Cleanup(func() { _ = resp.Body.Close() })
 	br := bufio.NewReader(resp.Body)
 	if line, _ := br.ReadString('\n'); line != "data: 1\n" {
 		t.Fatalf("first line %q", line)
@@ -157,8 +158,8 @@ func chat(t *testing.T, proxyURL, content string) *http.Response {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	return resp
 }
 
@@ -172,7 +173,7 @@ func leasePost(t *testing.T, adminURL, path, body, key string) (int, map[string]
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var out map[string]any
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = json.Unmarshal(raw, &out)
@@ -187,7 +188,7 @@ func leaseStatus(t *testing.T, adminURL, key string) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -404,8 +405,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("no key: status %d, want 200", resp.StatusCode)
 	}
@@ -416,8 +417,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("probe blocked: %d", resp.StatusCode)
 	}
@@ -426,8 +427,8 @@ func TestLeaseAuth(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("%s without key: %d, want 401", path, resp.StatusCode)
 		}
@@ -438,8 +439,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list with key: %d", resp.StatusCode)
 	}

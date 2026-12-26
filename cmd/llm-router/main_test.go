@@ -61,7 +61,7 @@ backends:
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	br := bufio.NewReader(resp.Body)
 	if line, _ := br.ReadString('\n'); line != "data: 1\n" {
 		t.Fatalf("first line %q", line)
@@ -72,7 +72,7 @@ backends:
 	for {
 		r, err := http.Get(adminURL + "/readyz")
 		if err == nil {
-			r.Body.Close()
+			_ = r.Body.Close()
 			if r.StatusCode == http.StatusServiceUnavailable {
 				break
 			}
@@ -85,7 +85,7 @@ backends:
 	// After the delay the listener closes for new connections.
 	time.Sleep(300 * time.Millisecond)
 	if c, err := net.DialTimeout("tcp", pl.Addr().String(), 200*time.Millisecond); err == nil {
-		c.Close()
+		_ = c.Close()
 		t.Fatal("proxy still accepts connections while draining")
 	}
 	select {

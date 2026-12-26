@@ -497,7 +497,7 @@ func TestContextGauges(t *testing.T) {
 				backend = strings.Trim(backend, `"`)
 			}
 			var v float64
-			fmt.Sscanf(rest, "%g", &v)
+			_, _ = fmt.Sscanf(rest, "%g", &v)
 			if out[fam] == nil {
 				out[fam] = map[string]float64{}
 			}

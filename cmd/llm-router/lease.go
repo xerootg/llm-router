@@ -50,7 +50,7 @@ Example:
 // process exit code.
 func runLease(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, leaseUsage)
+		_, _ = fmt.Fprint(stderr, leaseUsage)
 		return 2
 	}
 	switch args[0] {
@@ -63,10 +63,10 @@ func runLease(args []string, getenv func(string) string, stdout, stderr io.Write
 	case "wait":
 		return leaseWait(args[1:], getenv, stdout, stderr)
 	case "help", "-h", "--help":
-		fmt.Fprint(stdout, leaseUsage)
+		_, _ = fmt.Fprint(stdout, leaseUsage)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "lease: unknown verb %q\n\n%s", args[0], leaseUsage)
+		_, _ = fmt.Fprintf(stderr, "lease: unknown verb %q\n\n%s", args[0], leaseUsage)
 		return 2
 	}
 }
@@ -85,12 +85,12 @@ func leaseCommon(fs *flag.FlagSet) (addr, keyEnv *string, httpTimeout *time.Dura
 }
 
 func leaseFlagsError(stderr io.Writer, err error) int {
-	fmt.Fprintf(stderr, "lease: %v\n", err)
+	_, _ = fmt.Fprintf(stderr, "lease: %v\n", err)
 	return 2
 }
 
 func leaseFail(stderr io.Writer, err error) int {
-	fmt.Fprintf(stderr, "lease: %v\n", err)
+	_, _ = fmt.Fprintf(stderr, "lease: %v\n", err)
 	return 1
 }
 
@@ -128,7 +128,7 @@ func leaseDo(getenv func(string) string, addr, keyEnv string, timeout time.Durat
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err
@@ -203,7 +203,7 @@ func leaseTake(args []string, getenv func(string) string, stdout, stderr io.Writ
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return leaseFail(stderr, err)
 	}
-	fmt.Fprintf(stdout, "%s state=%s holder=%s expires=%s\n",
+	_, _ = fmt.Fprintf(stdout, "%s state=%s holder=%s expires=%s\n",
 		resp.Lease.Backend, resp.Lease.State, resp.Lease.Holder, resp.Lease.Expires.Format(time.RFC3339))
 	if resp.Wait != nil {
 		if code := leaseWaitResult(*backend, resp.Wait.State, resp.Wait.Drained, stdout); code != 0 {
@@ -219,16 +219,16 @@ func leaseTake(args []string, getenv func(string) string, stdout, stderr io.Writ
 func leaseWaitResult(backend, state string, drained bool, stdout io.Writer) int {
 	switch {
 	case drained:
-		fmt.Fprintf(stdout, "%s drained\n", backend)
+		_, _ = fmt.Fprintf(stdout, "%s drained\n", backend)
 		return 0
 	case state == balancer.StateReturning:
-		fmt.Fprintf(stdout, "%s is returning: the lease has ended and the router is waiting for a passing health check\n", backend)
+		_, _ = fmt.Fprintf(stdout, "%s is returning: the lease has ended and the router is waiting for a passing health check\n", backend)
 		return 1
 	case state == "":
-		fmt.Fprintf(stdout, "%s has no maintenance lease\n", backend)
+		_, _ = fmt.Fprintf(stdout, "%s has no maintenance lease\n", backend)
 		return 1
 	default:
-		fmt.Fprintf(stdout, "%s still %s (timed out)\n", backend, state)
+		_, _ = fmt.Fprintf(stdout, "%s still %s (timed out)\n", backend, state)
 		return 1
 	}
 }
@@ -255,7 +255,7 @@ func leaseRelease(args []string, getenv func(string) string, stdout, stderr io.W
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return leaseFail(stderr, err)
 	}
-	fmt.Fprintf(stdout, "%s state=%s (returns to the pool once its health check passes)\n",
+	_, _ = fmt.Fprintf(stdout, "%s state=%s (returns to the pool once its health check passes)\n",
 		resp.Lease.Backend, resp.Lease.State)
 	return 0
 }
@@ -274,7 +274,7 @@ func leaseList(args []string, getenv func(string) string, stdout, stderr io.Writ
 	if err := json.Indent(&pretty, data, "", "  "); err != nil {
 		pretty.Write(data)
 	}
-	fmt.Fprintln(stdout, pretty.String())
+	_, _ = fmt.Fprintln(stdout, pretty.String())
 	return 0
 }
 
