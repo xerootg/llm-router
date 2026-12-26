@@ -117,17 +117,21 @@ func leaseRig(t *testing.T, yaml string) (proxyURL, adminURL string) {
 	pl, _ := net.Listen("tcp", "127.0.0.1:0")
 	al, _ := net.Listen("tcp", "127.0.0.1:0")
 	stopCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
+	// done only signals that run has stopped; its error is uninteresting
+	// here (the stop is the assertion), so the goroutine drops it.
+	done := make(chan struct{}, 1)
 	logw := io.Discard
 	if testing.Verbose() {
 		logw = os.Stderr
 	}
-	go func() { done <- run(stopCtx, pl, al, cfg, clients, slog.New(slog.NewTextHandler(logw, nil))) }()
+	go func() {
+		_ = run(stopCtx, pl, al, cfg, clients, slog.New(slog.NewTextHandler(logw, nil)))
+		close(done)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case err := <-done:
-			_ = err
+		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Error("run did not stop")
 		}

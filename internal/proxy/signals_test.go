@@ -111,7 +111,7 @@ func TestFweSignalsEndToEnd(t *testing.T) {
 				return false
 			}
 		}
-		return bal.Status().Backends[1].SignalsAgeMS != 0
+		return bal.Status().Backends[1].SignalsAgeMS != nil
 	})
 
 	// The chain the fwe slot holds: the request goes to the second preference.
@@ -129,14 +129,12 @@ func TestFweSignalsEndToEnd(t *testing.T) {
 	}
 
 	// The signals endpoint failing drops the backend's body: the same
-	// conversation falls back to the first preference. The rig leaves the
-	// latency scorer out because a backend with no rates at all scores as
-	// instant (the optimistic unknown-rates rule in pick.go), which would
-	// mask the loss of credit; with prefix_cache and queue only, both
-	// backends tie once the body is gone and the stable order picks b0.
+	// conversation falls back to the first preference. The rig scores with
+	// prefix_cache and queue only, so once the body is gone both backends
+	// tie and the stable order picks b0.
 	fweb.signalsFail.Store(true)
 	eventually(t, func() bool {
-		return bal.Status().Backends[1].SignalsAgeMS == 0
+		return bal.Status().Backends[1].SignalsAgeMS == nil
 	})
 	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, false, user)); got != "b0/scored" {
 		t.Errorf("request after the signals poll failed went to %s, want b0", got)

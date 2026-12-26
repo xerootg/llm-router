@@ -233,8 +233,12 @@ func TestRouterCreditNeverOvercounts(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			const cachedTokens = 140
 			signals := signalsFor(t, []byte(r.first), r.turn, cachedTokens, 3, false)
+			parsed, err := Parse(signals)
+			if err != nil {
+				t.Fatalf("parse signals: %v", err)
+			}
 			chain := Chain([]byte(r.followUp), "")
-			credit, _ := Credit(signals, chain)
+			credit, _ := Credit(parsed, chain)
 			// What the server reuses for the follow-up: the reported count
 			// when the row says the conversation continues on the slot,
 			// nothing when the spec takes the prefix away.
@@ -255,9 +259,31 @@ func TestRouterCreditNeverOvercounts(t *testing.T) {
 	}
 }
 
+// creditOf parses a signals body and reads the credit a request with chain
+// would earn from it. A body that does not parse earns nothing, the same way
+// the poll loop drops one: the router only ever under-counts.
+func creditOf(body []byte, chain []string) (int, int64) {
+	parsed, err := Parse(body)
+	if err != nil {
+		return 0, -1
+	}
+	return Credit(parsed, chain)
+}
+
+// ratesOf parses a signals body and reads its rates. A body that does not
+// parse publishes no rates.
+func ratesOf(body []byte, busy int) (float64, float64) {
+	parsed, err := Parse(body)
+	if err != nil {
+		return 0, 0
+	}
+	return Rates(parsed, busy)
+}
+
 // Credit reads only what the spec lets it: a schema version the router does
-// not know, a draining server, a partial prefix match, an unknown reuse
-// claim and a missing token count all count as nothing.
+// not know, a draining server or one that does not say, a slot without an id,
+// a partial prefix match, an unknown reuse claim and a missing token count
+// all count as nothing.
 func TestCreditRefusals(t *testing.T) {
 	chain := Chain([]byte(`{"messages":[{"role":"user","content":"hi"}]}`), "")
 	if len(chain) != 1 {
@@ -270,42 +296,61 @@ func TestCreditRefusals(t *testing.T) {
 		return fmt.Sprintf(`{"schema_version":3,"draining":false,"slots":[{"id":0,"state":"idle","n_ctx":8,"cached_tokens":%s,"reuse":%s,"prefix":{"hashes":%s,"tokens":[1]}}]}`, c, r, h)
 	}
 	full := slot(chain, 140, "full_resident_prefix")
-	if got, slotID := Credit([]byte(full), chain); got != 140 || slotID != 0 {
+	if got, slotID := creditOf([]byte(full), chain); got != 140 || slotID != 0 {
 		t.Errorf("credit = %d, slot %d, want 140 on slot 0", got, slotID)
 	}
-	if got, _ := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":2`, 1)), chain); got != 0 {
+	if got, _ := creditOf([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":2`, 1)), chain); got != 0 {
 		t.Errorf("schema version 2 must earn no credit")
 	}
-	if got, _ := Credit([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":4`, 1)), chain); got != 0 {
+	if got, _ := creditOf([]byte(strings.Replace(full, `"schema_version":3`, `"schema_version":4`, 1)), chain); got != 0 {
 		t.Errorf("schema version above the highest known must earn no credit")
 	}
-	if got, _ := Credit([]byte(strings.Replace(full, `"draining":false`, `"draining":true`, 1)), chain); got != 0 {
+	if got, _ := creditOf([]byte(strings.Replace(full, `"draining":false`, `"draining":true`, 1)), chain); got != 0 {
 		t.Errorf("a draining server must earn no credit")
 	}
-	if got, _ := Credit([]byte(slot(chain[:0], 140, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := creditOf([]byte(strings.Replace(full, `"draining":false`, `"draining":null`, 1)), chain); got != 0 {
+		t.Errorf("a null draining field must earn no credit")
+	}
+	if got, _ := creditOf([]byte(strings.Replace(full, `"draining":false,`, ``, 1)), chain); got != 0 {
+		t.Errorf("a body that does not say whether it drains must earn no credit")
+	}
+	if got, _ := creditOf([]byte(strings.Replace(full, `"schema_version"`, `"Schema_Version"`, 1)), chain); got != 0 {
+		t.Errorf("a differently-cased schema_version key must earn no credit")
+	}
+	if got, _ := creditOf([]byte(strings.Replace(full, `"draining"`, `"DRAINING"`, 1)), chain); got != 0 {
+		t.Errorf("a differently-cased draining key must earn no credit")
+	}
+	if got, _ := creditOf([]byte(strings.Replace(full, `"id":0,`, ``, 1)), chain); got != 0 {
+		t.Errorf("a slot without an id must earn no credit: a grant could not be recorded against it")
+	}
+	if got, _ := creditOf([]byte(slot(chain[:0], 140, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a slot without a chain must earn no credit")
 	}
 	// A partial prefix is never credited: the slot's cache continues past the
 	// agreed elements.
 	longer := Chain([]byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"}]}`), "")
-	if got, _ := Credit([]byte(slot(longer, 140, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := creditOf([]byte(slot(longer, 140, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a slot chain longer than the request's must earn no credit")
 	}
-	if got, _ := Credit([]byte(slot(chain, 140, "longest_common_prefix")), chain); got != 0 {
+	if got, _ := creditOf([]byte(slot(chain, 140, "longest_common_prefix")), chain); got != 0 {
 		t.Errorf("an unknown reuse claim must earn no credit")
 	}
-	if got, _ := Credit([]byte(slot(chain, nil, "full_resident_prefix")), chain); got != 0 {
+	if got, _ := creditOf([]byte(slot(chain, nil, "full_resident_prefix")), chain); got != 0 {
 		t.Errorf("a missing token count must earn no credit")
 	}
-	if got, _ := Credit([]byte(`not json`), chain); got != 0 {
+	if got, _ := creditOf([]byte(`not json`), chain); got != 0 {
 		t.Errorf("a malformed body must earn no credit")
 	}
-	if got, _ := Credit([]byte(full), nil); got != 0 {
+	parsed, err := Parse([]byte(full))
+	if err != nil {
+		t.Fatalf("parse full: %v", err)
+	}
+	if got, _ := Credit(parsed, nil); got != 0 {
 		t.Errorf("a request without a chain must earn no credit")
 	}
 	// The largest matching slot wins.
 	signals := fmt.Sprintf(`{"schema_version":3,"draining":false,"slots":[{"id":0,"state":"idle","n_ctx":8,"cached_tokens":9,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[1]}},{"id":1,"state":"idle","n_ctx":8,"cached_tokens":140,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[1]}}]}`, mustJSON(chain), mustJSON(chain))
-	if got, slotID := Credit([]byte(signals), chain); got != 140 || slotID != 1 {
+	if got, slotID := creditOf([]byte(signals), chain); got != 140 || slotID != 1 {
 		t.Errorf("credit = %d on slot %d, want the largest match (140 on slot 1)", got, slotID)
 	}
 }
@@ -319,35 +364,56 @@ func mustJSON(v any) string {
 }
 
 // Rates reads the prefill figure and the per-stream decode rate of the bucket
-// for the backend's current load. A bucket without a measurement yields no
+// for the backend's current load — but only from a body the router can act
+// on: a schema version it does not know, a draining server or one that does
+// not say publishes no rates at all. A bucket without a measurement yields no
 // decode rate; a load deeper than any measured bucket reads the deepest
 // measured one, because an unknown rate would make the backend look
 // infinitely fast to the placement scorers.
 func TestRates(t *testing.T) {
-	body := []byte(`{"schema_version":3,"rates":{"prefill_tok_s":912.4,"decode_tok_s":[14.8,19.0,null]}}`)
-	if prefill, decode := Rates(body, 0); prefill != 912.4 || decode != 14.8 {
+	body := []byte(`{"schema_version":3,"draining":false,"rates":{"prefill_tok_s":912.4,"decode_tok_s":[14.8,19.0,null]}}`)
+	parsed, err := Parse(body)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if prefill, decode := Rates(parsed, 0); prefill != 912.4 || decode != 14.8 {
 		t.Errorf("idle backend: prefill %v decode %v, want 912.4 and 14.8", prefill, decode)
 	}
-	if prefill, decode := Rates(body, 1); prefill != 912.4 || decode != 9.5 {
+	if prefill, decode := Rates(parsed, 1); prefill != 912.4 || decode != 9.5 {
 		t.Errorf("one busy slot: prefill %v decode %v, want 912.4 and 9.5 (19.0 over 2 streams)", prefill, decode)
 	}
 	// A null bucket falls back to the deepest measured one: the decode term
 	// must not vanish while any measurement exists.
-	if _, decode := Rates(body, 2); decode != 9.5 {
+	if _, decode := Rates(parsed, 2); decode != 9.5 {
 		t.Errorf("a null bucket: decode %v, want the deepest measured bucket's 9.5", decode)
 	}
 	// Busy past the measured buckets: the deepest measurement is the best
 	// grounded estimate, so the decode term must not vanish.
-	if _, decode := Rates(body, 9); decode != 9.5 {
+	if _, decode := Rates(parsed, 9); decode != 9.5 {
 		t.Errorf("beyond the measured buckets: decode %v, want the deepest measured bucket's 9.5", decode)
 	}
-	if prefill, _ := Rates([]byte(`{"rates":{"prefill_tok_s":null,"decode_tok_s":[]}}`), 0); prefill != 0 {
+	rateBody := func(fields string) string {
+		return `{"schema_version":3,"draining":false,"rates":` + fields + `}`
+	}
+	if prefill, _ := ratesOf([]byte(rateBody(`{"prefill_tok_s":null,"decode_tok_s":[]}`)), 0); prefill != 0 {
 		t.Errorf("a null prefill figure must read as unknown, got %v", prefill)
 	}
-	if _, decode := Rates([]byte(`{"rates":{"prefill_tok_s":912.4,"decode_tok_s":[null,null]}}`), 1); decode != 0 {
+	if _, decode := ratesOf([]byte(rateBody(`{"prefill_tok_s":912.4,"decode_tok_s":[null,null]}`)), 1); decode != 0 {
 		t.Errorf("no measured bucket at all must read as unknown, got %v", decode)
 	}
-	if prefill, decode := Rates([]byte(`not json`), 0); prefill != 0 || decode != 0 {
+	if prefill, decode := ratesOf([]byte(`not json`), 0); prefill != 0 || decode != 0 {
 		t.Errorf("a malformed body must read as unknown, got %v and %v", prefill, decode)
+	}
+	// The same rates from a body the router cannot act on read as unknown.
+	rates := `{"prefill_tok_s":912.4,"decode_tok_s":[14.8,19.0]}`
+	for name, body := range map[string]string{
+		"schema 2":        strings.Replace(rateBody(rates), `"schema_version":3`, `"schema_version":2`, 1),
+		"draining true":   strings.Replace(rateBody(rates), `"draining":false`, `"draining":true`, 1),
+		"draining null":   strings.Replace(rateBody(rates), `"draining":false`, `"draining":null`, 1),
+		"draining absent": `{"schema_version":3,"rates":` + rates + `}`,
+	} {
+		if prefill, decode := ratesOf([]byte(body), 0); prefill != 0 || decode != 0 {
+			t.Errorf("%s: rates %v and %v, want unknown", name, prefill, decode)
+		}
 	}
 }

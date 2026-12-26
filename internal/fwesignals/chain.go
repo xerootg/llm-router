@@ -3,6 +3,7 @@
 package fwesignals
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"strconv"
@@ -18,8 +19,9 @@ import (
 // the request has no chain. The request has no chain when preserve_thinking
 // resolves false, when the resolved reasoning effort is one the template does
 // not know, when a number literal inside messages or tools is not written in
-// its canonical form, or when the body is not valid JSON. salt is the fleet
-// salt (placement.signals_salt_env, already trimmed); the empty salt computes
+// its canonical form, when a chain-read top-level field is repeated, or when
+// the body is not valid JSON. salt is the fleet salt
+// (placement.signals_salt_env, already trimmed); the empty salt computes
 // unkeyed hashes.
 func Chain(body []byte, salt string) []string {
 	seedText, elements, key, ok := chainInputs(body, salt)
@@ -41,6 +43,10 @@ func Chain(body []byte, salt string) []string {
 // chain or the body is not a chat request.
 func chainInputs(body []byte, salt string) (seedText string, elements []any, key *[32]byte, ok bool) {
 	if !utf8.Valid(body) {
+		return "", nil, nil, false
+	}
+	if hasDuplicateTopLevelMember(body, "messages", "tools", "chat_template_kwargs",
+		"reasoning_effort", "enable_thinking", "preserve_thinking") {
 		return "", nil, nil, false
 	}
 	if salt != "" {
@@ -276,6 +282,49 @@ func topLevelMember(body string, key string) (string, bool) {
 		i++
 	}
 	return "", false
+}
+
+// hasDuplicateTopLevelMember reports whether any of fields appears more than
+// once at the top level of a JSON object body. The raw-text reader
+// (topLevelMember) takes the first occurrence of a member and encoding/json's
+// decoder the last, so a duplicated chain-read field would give the two
+// halves of the chain computation different views of one request; such a
+// request earns no chain instead. A body that is not a JSON object, or whose
+// walk fails for any reason, reports no duplicate — the caller's own parse
+// rejects such bodies on its own.
+func hasDuplicateTopLevelMember(body []byte, fields ...string) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return false
+		}
+		if seen[key] {
+			for _, f := range fields {
+				if f == key {
+					return true
+				}
+			}
+		}
+		seen[key] = true
+		if err := skipValue(dec); err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // literalsCanonical reports whether every number literal in text (outside

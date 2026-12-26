@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xerootg/llm-router/internal/config"
+	"github.com/xerootg/llm-router/internal/fwesignals"
 	"github.com/xerootg/llm-router/internal/metrics"
 )
 
@@ -466,6 +467,12 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 		if ctx.Err() != nil {
 			return
 		}
+		var parsed *fwesignals.Signals
+		if err == nil {
+			// The body is parsed once here, outside the balancer lock; a body
+			// that does not parse is a failed poll.
+			parsed, err = fwesignals.Parse(body)
+		}
 		b.mu.Lock()
 		if err != nil {
 			failures++
@@ -481,7 +488,7 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
 			}
 			failures = 0
-			b.fwe.store(be.cfg.Name, body, pollStart)
+			b.fwe.store(be.cfg.Name, parsed, pollStart)
 			be.signalsAt = b.now()
 			b.dispatchLocked()
 		}
@@ -770,9 +777,11 @@ type BackendStatus struct {
 	// Lease is the backend's maintenance lease, nil (absent) when it has none.
 	Lease *LeaseInfo `json:"lease,omitempty"`
 	// SignalsAgeMS is how long ago the backend's scheduler-signals body was
-	// last stored (absent while none is held: not polled yet, or the poll is
-	// failing and the stale body was dropped).
-	SignalsAgeMS int64 `json:"signals_age_ms,omitempty"`
+	// last stored (null while none is held: not polled yet, or the poll is
+	// failing and the stale body was dropped). A pointer rather than a plain
+	// integer so a body younger than a millisecond still reads as 0 instead
+	// of disappearing.
+	SignalsAgeMS *int64 `json:"signals_age_ms"`
 }
 
 // Status is the /status page.
@@ -818,7 +827,8 @@ func (b *Balancer) Status() Status {
 			bs.Lease = &li
 		}
 		if !be.signalsAt.IsZero() {
-			bs.SignalsAgeMS = now.Sub(be.signalsAt).Milliseconds()
+			age := now.Sub(be.signalsAt).Milliseconds()
+			bs.SignalsAgeMS = &age
 		}
 		s.Backends = append(s.Backends, bs)
 	}

@@ -73,16 +73,16 @@ long_prompt:
 #   latency     — predicted time to a finished answer, from the prefill and
 #     decode rates the router has observed at that backend (engine-measured
 #     on a backend with signals: fwe, otherwise the router's own timings)
-placement:
-  scorers:
-    prefix_cache: 10
-    queue: 1
-    latency: 1
-  affinity_margin: 0.05
-  # signals_salt_env: FWE_SIGNALS_SALT  # example: env var with the fleet-wide
-  #   salt shared with the engines' signal publishing; requests are chained
-  #   with a salted hash so signals only match within one fleet. Must resolve
-  #   (non-blank) when any backend sets signals: fwe; unset = unsalted.
+# placement:
+#   scorers:
+#     prefix_cache: 10
+#     queue: 1
+#     latency: 1
+#   affinity_margin: 0.05
+#   # signals_salt_env: FWE_SIGNALS_SALT  # example: env var with the fleet-wide
+#   #   salt shared with the engines' signal publishing; requests are chained
+#   #   with a salted hash so signals only match within one fleet. If set it
+#   #   must resolve to a non-blank value; unset = unsalted.
 
 timeouts:
   connect: 5s

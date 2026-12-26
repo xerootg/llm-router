@@ -241,11 +241,20 @@ func TestChainRefusals(t *testing.T) {
 		"invalid utf-8":     "{\"messages\":[{\"role\":\"user\",\"content\":\"\xff\"}]}",
 		"lone surrogate":    `{"messages":[{"role":"user","content":"\ud800"}]}`,
 		"surrogate pair ok": `{"messages":[{"role":"user","content":"\ud83d\ude00"}]}`,
+		// A repeated top-level field would leave the raw-text reader and the
+		// decoder reading different occurrences of the same member.
+		"duplicate messages":         `{"messages":[{"role":"user","content":"hi"}],"messages":[{"role":"user","content":"ho"}]}`,
+		"duplicate tools":            `{"messages":[{"role":"user","content":"hi"}],"tools":null,"tools":null}`,
+		"duplicate thinking kwarg":   `{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false},"chat_template_kwargs":{"enable_thinking":false}}`,
+		"duplicate effort":           `{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high","reasoning_effort":"high"}`,
+		"duplicate enable":           `{"messages":[{"role":"user","content":"hi"}],"enable_thinking":true,"enable_thinking":true}`,
+		"duplicate preserve":         `{"messages":[{"role":"user","content":"hi"}],"preserve_thinking":true,"preserve_thinking":true}`,
+		"duplicate untyped field ok": `{"messages":[{"role":"user","content":"hi"}],"max_tokens":16,"max_tokens":16}`,
 	} {
 		switch name {
-		case "surrogate pair ok":
+		case "surrogate pair ok", "duplicate untyped field ok":
 			if chain := Chain([]byte(body), ""); chain == nil {
-				t.Errorf("%s: a paired surrogate must keep its chain", name)
+				t.Errorf("%s: must keep its chain", name)
 			}
 		default:
 			if chain := Chain([]byte(body), ""); chain != nil {

@@ -31,7 +31,7 @@ type fweSignals struct {
 	llama *llamaSignals
 
 	mu        sync.Mutex
-	bodies    map[string][]byte
+	bodies    map[string]*fwesignals.Signals
 	pollStart map[string]time.Time
 	grants    map[string]map[int64]time.Time
 }
@@ -44,19 +44,21 @@ func newFweSignals(fwe []string) *fweSignals {
 	return &fweSignals{
 		fwe:       names,
 		llama:     newLlamaSignals(),
-		bodies:    map[string][]byte{},
+		bodies:    map[string]*fwesignals.Signals{},
 		pollStart: map[string]time.Time{},
 		grants:    map[string]map[int64]time.Time{},
 	}
 }
 
-// store keeps the last good signals body of a backend, replacing any earlier
-// one, together with the time the poll that produced it started. Grants on
-// slots made before that start are forgotten: the poll ran after them, so the
-// body reflects the slots those grants took.
-func (s *fweSignals) store(name string, body []byte, pollStart time.Time) {
+// store keeps the last good parsed signals body of a backend, replacing any
+// earlier one, together with the time the poll that produced it started. The
+// body is parsed once by the poll loop before it gets here, so every later
+// decision reads the parsed form instead of re-parsing under the balancer
+// lock. Grants on slots made before that start are forgotten: the poll ran
+// after them, so the body reflects the slots those grants took.
+func (s *fweSignals) store(name string, parsed *fwesignals.Signals, pollStart time.Time) {
 	s.mu.Lock()
-	s.bodies[name] = body
+	s.bodies[name] = parsed
 	s.pollStart[name] = pollStart
 	for slot, at := range s.grants[name] {
 		if at.Before(pollStart) {
