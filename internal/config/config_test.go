@@ -189,3 +189,61 @@ backends: [{name: a, url: 'http://x.example'}]
 		t.Fatal("negative min_free_slots must fail")
 	}
 }
+
+func TestPlacementConfig(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	c, err := Parse([]byte("placement: {scorers: {queue: 1, latency: 2}}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.Scorers["queue"] != 1 || c.Placement.Scorers["latency"] != 2 || len(c.Placement.Scorers) != 2 {
+		t.Fatalf("scorers: %+v", c.Placement.Scorers)
+	}
+	if c.Placement.AffinityMargin != 0.05 {
+		t.Fatalf("margin %v, want the 0.05 default", c.Placement.AffinityMargin)
+	}
+
+	// An explicit margin is kept.
+	c, err = Parse([]byte("placement: {scorers: {queue: 1}, affinity_margin: 0.2}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.AffinityMargin != 0.2 {
+		t.Fatalf("margin %v, want 0.2", c.Placement.AffinityMargin)
+	}
+
+	// No placement section: no scorers.
+	c, err = Parse([]byte(backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.Scorers != nil {
+		t.Fatalf("scorers %+v without a placement section, want nil", c.Placement.Scorers)
+	}
+
+	// An empty placement section or empty scorers map: also no scorers.
+	for _, y := range []string{"placement: {}\n" + backends, "placement: {scorers: {}}\n" + backends} {
+		c, err = Parse([]byte(y), env(nil), os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Placement.Scorers != nil {
+			t.Fatalf("scorers %+v for %q, want nil", c.Placement.Scorers, y)
+		}
+	}
+}
+
+func TestPlacementConfigErrors(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	for _, y := range []string{
+		"placement: {scorers: {speed: 1}}",  // unknown scorer
+		"placement: {scorers: {queue: 0}}",  // zero weight
+		"placement: {scorers: {queue: -1}}", // negative weight
+		"placement: {scorers: {queue: 1}, affinity_margin: -0.1}",
+		"placement: {scorers: {queue: 1}, affinity_margin: 1.5}",
+	} {
+		if _, err := Parse([]byte(y+"\n"+backends), env(nil), os.ReadFile); err == nil {
+			t.Fatalf("%q parsed, want an error", y)
+		}
+	}
+}

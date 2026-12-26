@@ -145,7 +145,6 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			AllowDowngrade:   *cfg.Affinity.AllowDowngrade,
 			LongPromptTokens: cfg.LongPrompt.Tokens,
 		},
-		signals: newLlamaSignals(),
 		aff:          newAffinityCache(cfg.Affinity.TTL.D(), cfg.Affinity.MaxEntries),
 		maintPath:    cfg.Maintenance.Path,
 		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
@@ -162,6 +161,7 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			Latency:     w["latency"],
 		}
 		b.policy.AffinityMargin = cfg.Placement.AffinityMargin
+		b.signals = newLlamaSignals()
 	}
 	for i, bc := range cfg.Backends {
 		b.backends = append(b.backends, newBackend(bc, i))

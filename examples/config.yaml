@@ -54,6 +54,29 @@ affinity:
 long_prompt:
   tokens: 16000
 
+# Weighted placement (off by default): with scorers configured, a non-priority
+# request is placed by scoring the backends that can hold it now and picking
+# the best score (reason scored), instead of the plain preference-order pick.
+# Each scorer contributes a 0..1 score weighted by its weight; a scorer with
+# no signal for a backend contributes 0 while its weight still divides, so
+# scores stay comparable across backends the router knows different amounts
+# about. With scorers on, the long_prompt rule above is replaced by the
+# latency scorer. The conversation's affinity backend is kept unless a rival
+# scores better by more than affinity_margin (default 0.05; an affinity win
+# still reports reason affinity). Remove the whole section to turn scoring
+# off again.
+#
+#   prefix_cache — how much of this request's prompt the backend's cache
+#     plausibly holds (from prompt-cache affinity)
+#   queue       — free slots against busy ones
+#   latency     — predicted time to a finished answer, from the prefill and
+#     decode rates the router has observed at that backend
+placement:
+  scorers:
+    queue: 1
+    latency: 1
+  affinity_margin: 0.05
+
 timeouts:
   connect: 5s
   idle: 2h                  # no bytes from the backend for this long cancels the request

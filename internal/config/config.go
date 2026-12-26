@@ -155,8 +155,10 @@ type Placement struct {
 	Scorers map[string]float64 `yaml:"scorers"`
 	// AffinityMargin is how much better a non-affinity candidate's score must
 	// be (as a fraction of the full score range) before a request leaves the
-	// backend whose cache holds its conversation prefix. 0 moves on any tie or
-	// better; the default is 0.05. Only read when scorers are configured.
+	// backend whose cache holds its conversation prefix. The default is 0.05;
+	// 0 (or omitting the field) keeps that default, so use a small positive
+	// value such as 0.001 to move on almost any better score. Only read when
+	// scorers are configured.
 	AffinityMargin float64 `yaml:"affinity_margin"`
 }
 

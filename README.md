@@ -120,17 +120,44 @@ Adding a machine is one more entry under `backends`.
 2. Prompt estimate > largest slot of every backend x `reject_slack`: `413`.
 3. Priority key: the first healthy backend whose largest slot holds the prompt.
 4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
-   (`long_prompt`), affinity included.
-5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
+   (`long_prompt`), affinity included. With `placement.scorers` configured this rule is replaced by
+   the latency scorer (see below).
+5. With `placement.scorers` configured: every backend that "fits" (see 6) is scored with the
+   weighted scorers and the best score wins (`scored`). The conversation's affinity backend is kept
+   unless a rival scores better by more than `placement.affinity_margin` (an affinity win still
+   reports `affinity`). When nothing fits, the rules below decide unchanged.
+6. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
    the router's own `max_inflight` (if set) is not reached, and it is not at its `max_busy_slots` (if
    set). Affinity backend first if it has room, at `max_busy_slots` or not (with `allow_downgrade:
    false` only if it is not worse than the best fit, or when nothing fits), then the first fitting
    backend in order.
-6. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
+7. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
    `Retry-After` when the queue is full or the wait times out.
 
 Every response carries `X-LLM-Router-Backend` and `X-LLM-Router-Reason` (`preferred`, `spill`,
-`failover`, `priority`, `affinity`, `long_prompt`, `passthrough`) unless `response_headers: false`.
+`failover`, `priority`, `affinity`, `long_prompt`, `scored`, `passthrough`) unless `response_headers: false`.
+
+### Placement scorers
+
+Without a `placement` section the router keeps its plain preference-order pick. With
+`placement.scorers` configured, a non-priority request is placed by scoring: each backend that can
+hold the request now gets a 0..1 score per configured scorer, weighted by its configured weight and
+averaged over the total weight. A scorer that has no signal for a backend contributes 0, but its
+weight still divides, so scores stay comparable between backends the router knows different amounts
+about. Known scorers:
+
+- `prefix_cache` — how much of this request's prompt the backend's prompt cache plausibly holds
+  already. llama-server publishes no cache state, so this comes from prompt-cache affinity: the
+  backend that served the conversation last is credited with its last request's prompt estimate,
+  everything else with 0.
+- `queue` — the live capacity picture: free slots against busy ones.
+- `latency` — the predicted time to a finished answer, from the prefill and decode rates the router
+  has observed at that backend (an EWMA over its own measurements of finished requests, fed by
+  response timing). Unmeasured rates contribute nothing rather than a guess, so a backend the router
+  has never seen scores as if instant until the first measurement lands.
+
+`placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
+leaves the backend whose cache holds its conversation prefix.
 
 ## Admin port
 
