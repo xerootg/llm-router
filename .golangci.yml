@@ -1,0 +1,4 @@
+# golangci-lint v2 configuration. The default linter set (errcheck, govet,
+# ineffassign, staticcheck, unused) runs with no exceptions; the code passes
+# it. Keep it that way rather than adding exclusions.
+version: "2"
