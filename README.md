@@ -121,7 +121,7 @@ Adding a machine is one more entry under `backends`.
 3. Priority key: the first healthy backend whose largest slot holds the prompt.
 4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
    (`long_prompt`), affinity included. With `placement.scorers` configured this rule is replaced by
-   the latency scorer (see below).
+   the latency scorer (see below), and the `fast_prefill` flags have no effect on scored placement.
 5. With `placement.scorers` configured: every backend that "fits" (see 6) is scored with the
    weighted scorers and the best score wins (`scored`). The conversation's affinity backend is kept
    unless a rival scores better by more than `placement.affinity_margin` (an affinity win still
@@ -144,7 +144,8 @@ Without a `placement` section the router keeps its plain preference-order pick. 
 hold the request now gets a 0..1 score per configured scorer, weighted by its configured weight and
 averaged over the total weight. A scorer that has no signal for a backend contributes 0, but its
 weight still divides, so scores stay comparable between backends the router knows different amounts
-about. Known scorers:
+about. (The latency scorer is the one exception: an unknown rate scores as the worst measured
+candidate, never better — see below.) Known scorers:
 
 - `prefix_cache` — how much of this request's prompt the backend's prompt cache plausibly holds
   already. llama-server publishes no cache state, so this comes from prompt-cache affinity: the
@@ -154,10 +155,14 @@ about. Known scorers:
 - `queue` — the live capacity picture: free slots against busy ones.
 - `latency` — the predicted time to a finished answer, from the prefill and decode rates the router
   has observed at that backend (an EWMA over its own measurements of finished requests, fed by
-  response timing). Unmeasured rates contribute nothing rather than a guess, so a backend the router
-  has never seen scores as if instant until the first measurement lands. A backend with
-  `signals: fwe` reports engine-measured rates instead; the router does not mix in its own samples
-  for those backends.
+  response timing); a backend with `signals: fwe` reports engine-measured rates instead, and the
+  router does not mix in its own samples there. The score is relative to the candidates of the
+  decision: the fastest candidate scores 1 and one predicted to take ten times longer scores 0.1,
+  so a difference in seconds keeps its weight at every scale. Each backend is predicted to prefill
+  only the prompt its own cache does not hold. A backend with unknown rates — never measured, or a
+  signals body that failed to arrive — scores as the slowest measured candidate of the decision,
+  never better; when no candidate is measured, the scorer contributes nothing and the other scorers
+  decide.
 
 `placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
 leaves the backend whose cache holds its conversation prefix.

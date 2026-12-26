@@ -87,15 +87,19 @@ func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64
 }
 
 // latencyScores scores the predicted latency of every candidate relative to
-// the other candidates of the decision, from the rates they report. A backend
-// whose prefill or decode rate is unknown can only be placed by guessing, and
-// a guess would beat every measured rate: an unknown candidate therefore gets
-// the latency score of the worst fully known candidate — never a better one —
-// and when no candidate's rates are known the latency scorer contributes
-// nothing anywhere. A partly known backend is as unusable for prediction as a
-// fully unknown one, because the missing rate is the one that dominates (a
-// prefill-less estimate ignores the prompt, a decode-less one the answer).
-// The result is one score per candidates index.
+// the other candidates of the decision, from the rates they report. The
+// fastest candidate scores 1 and a candidate predicted to take ten times
+// longer scores 0.1: a difference in seconds keeps its meaning at every
+// scale, where an absolute mapping would saturate and let one free slot
+// outweigh a tenfold slowdown. A backend whose prefill or decode rate is
+// unknown can only be placed by guessing, and a guess would beat every
+// measured rate: an unknown candidate therefore gets the score of the worst
+// fully known candidate — never a better one — and when no candidate's rates
+// are known the latency scorer contributes nothing anywhere. A partly known
+// backend is as unusable for prediction as a fully unknown one, because the
+// missing rate is the one that dominates (a prefill-less estimate ignores
+// the prompt, a decode-less one the answer). The result is one score per
+// candidates index.
 func latencyScores(r Request, views []View, candidates []int, sig map[string]BackendSignals, w ScorerWeights) []float64 {
 	scores := make([]float64, len(candidates))
 	if w.Latency <= 0 {
@@ -103,16 +107,27 @@ func latencyScores(r Request, views []View, candidates []int, sig map[string]Bac
 	}
 	seconds := make([]float64, len(candidates))
 	known := make([]bool, len(candidates))
-	worst := 0.0
+	fastest, worst := 0.0, 0.0
 	anyKnown := false
 	for i, idx := range candidates {
 		seconds[i], known[i] = predictedSeconds(r, sig[views[idx].Name])
 		if known[i] {
-			anyKnown = true
+			if !anyKnown || seconds[i] < fastest {
+				fastest = seconds[i]
+			}
 			worst = max(worst, seconds[i])
+			anyKnown = true
 		}
 	}
 	if !anyKnown {
+		return scores
+	}
+	if fastest <= 0 {
+		// Every known candidate predicts an instant answer; an unknown one
+		// maps to the worst known (also instant) and ties them.
+		for i := range candidates {
+			scores[i] = 1
+		}
 		return scores
 	}
 	for i := range candidates {
@@ -120,7 +135,7 @@ func latencyScores(r Request, views []View, candidates []int, sig map[string]Bac
 		if !known[i] {
 			s = worst
 		}
-		scores[i] = 1 / (1 + s)
+		scores[i] = fastest / s
 	}
 	return scores
 }

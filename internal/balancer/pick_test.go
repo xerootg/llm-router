@@ -2,7 +2,10 @@
 
 package balancer
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // pickViews: two healthy backends, both with one free slot that fits anything.
 func pickViews() []View {
@@ -190,9 +193,10 @@ func TestPredictedSeconds(t *testing.T) {
 	}
 }
 
-// The latency scores are relative to the candidate set: an unknown candidate
-// scores exactly as the worst known one — never better — and when no
-// candidate's rates are known the scorer contributes nothing anywhere.
+// The latency scores are relative to the candidate set: the fastest known
+// candidate scores 1, slower ones proportionally, an unknown candidate scores
+// exactly as the worst known one — never better — and when no candidate's
+// rates are known the scorer contributes nothing anywhere.
 func TestLatencyScores(t *testing.T) {
 	views := pickViews()
 	w := ScorerWeights{Latency: 1}
@@ -204,9 +208,24 @@ func TestLatencyScores(t *testing.T) {
 	t.Run("unknown candidate scores as the worst known", func(t *testing.T) {
 		sig := map[string]BackendSignals{"big": {}, "small": measured}
 		got := latencyScores(r, views, []int{0, 1}, sig, w)
-		want := 1 / (1 + 40_000/3000.0 + 100/100.0)
-		if got[0] != want || got[1] != want {
-			t.Fatalf("got %v, want the measured score %v for both candidates", got, want)
+		// The measured backend is the only known candidate, so it is both the
+		// fastest and the worst: the unknown one ties it at 1.
+		if got[0] != 1 || got[1] != 1 {
+			t.Fatalf("got %v, want 1 for both candidates", got)
+		}
+	})
+	t.Run("ten times slower scores a tenth", func(t *testing.T) {
+		sig := map[string]BackendSignals{
+			"big":   {PrefillTokS: 3000, DecodeTokS: 100},
+			"small": {PrefillTokS: 300, DecodeTokS: 10},
+		}
+		got := latencyScores(r, views, []int{0, 1}, sig, w)
+		// big: 40,000/3,000 + 100/100 = 14.33 s; small: 40,000/300 + 10 = 143.3 s.
+		if got[0] != 1 {
+			t.Errorf("fastest candidate score %v, want 1", got[0])
+		}
+		if want := (40_000/3000.0 + 100/100.0) / (40_000/300.0 + 100/10.0); math.Abs(got[1]-want) > 1e-12 {
+			t.Errorf("slow candidate score %v, want %v", got[1], want)
 		}
 	})
 	t.Run("no known candidate: nothing contributes", func(t *testing.T) {
@@ -235,20 +254,20 @@ func TestLatencyPerBackendUncached(t *testing.T) {
 		"small": {PrefillTokS: 300, DecodeTokS: 100},
 	}
 	got := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 1})
-	wantBig := 1 / (1 + 1000/5000.0 + 100/100.0)
-	wantSmall := 1 / (1 + 51_000/300.0 + 100/100.0)
-	if got[0] != wantBig {
-		t.Errorf("affinity backend score %v, want %v (1,000 uncached on its own cache)", got[0], wantBig)
+	// big: 1,000/5,000 + 100/100 = 1.2 s (the fastest, so 1); small: the
+	// whole 51,000/300 + 100/100 = 171 s, scored relative to big's 1.2 s.
+	if got[0] != 1 {
+		t.Errorf("affinity backend score %v, want 1 (1,000 uncached on its own cache, fastest)", got[0])
 	}
-	if got[1] != wantSmall {
-		t.Errorf("rival score %v, want %v (the whole 51,000-token prompt to prefill)", got[1], wantSmall)
+	if want := (1000/5000.0 + 100/100.0) / (51_000/300.0 + 100/100.0); math.Abs(got[1]-want) > 1e-12 {
+		t.Errorf("rival score %v, want %v (the whole 51,000-token prompt to prefill)", got[1], want)
 	}
 }
 
 // The reviewer's repro: with an unknown-rate backend scoring the full
-// instant-latency term it beat the measured 3,000 tok/s backend 0.1111 to
-// 0.0291 on identical everything else. Now an unknown candidate can only tie
-// the measured one, and the tie keeps the earlier candidate.
+// instant-latency term it beat the measured 3,000 tok/s backend on identical
+// everything else. Now an unknown candidate can only tie the measured one,
+// and the tie keeps the earlier candidate.
 func TestPickUnknownNeverBeatsMeasured(t *testing.T) {
 	views := []View{
 		{Name: "measured", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
@@ -260,4 +279,50 @@ func TestPickUnknownNeverBeatsMeasured(t *testing.T) {
 	if views[i].Name != "measured" {
 		t.Errorf("winner %s, want measured: an unknown rate must never score better than a known one", views[i].Name)
 	}
+}
+
+// The reviewer's placement cases under the relative latency score: a
+// ten-times-slower backend keeps scoring a tenth of the fastest one however
+// big the numbers grow, so a free slot cannot buy back a tenfold slowdown,
+// but a real cached prefix still wins.
+func TestRelativeLatencyPlacement(t *testing.T) {
+	views := []View{
+		{Name: "fast", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+		{Name: "slow", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+	}
+	w := ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}
+
+	t.Run("one extra free slot does not buy a tenfold slowdown", func(t *testing.T) {
+		r := Request{PromptTokens: 40_000, NeedTokens: 40_100}
+		sig := map[string]BackendSignals{
+			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
+			"slow": {PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 2, BusySlots: 1},
+		}
+		i, affWon := Pick(views, r, []int{0, 1}, sig, w, 0.05)
+		if views[i].Name != "fast" || affWon {
+			t.Errorf("got (%s, %v), want (fast, false): 40,000 uncached tokens at 3,000 tok/s beat one extra slot at 300 tok/s", views[i].Name, affWon)
+		}
+	})
+	t.Run("mostly uncached prompt leaves the slow affinity backend", func(t *testing.T) {
+		r := Request{PromptTokens: 40_000, NeedTokens: 40_100, Affinity: "slow"}
+		sig := map[string]BackendSignals{
+			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
+			"slow": {PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 2, BusySlots: 1},
+		}
+		i, affWon := Pick(views, r, []int{0, 1}, sig, w, 0.05)
+		if views[i].Name != "fast" || affWon {
+			t.Errorf("got (%s, %v), want (fast, false): the rival beats the affinity backend by more than the margin", views[i].Name, affWon)
+		}
+	})
+	t.Run("a real cached prefix keeps the slow backend", func(t *testing.T) {
+		r := Request{PromptTokens: 2_000, NeedTokens: 2_100, Affinity: "slow"}
+		sig := map[string]BackendSignals{
+			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
+			"slow": {CachedPrefix: 2_000, PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 1, BusySlots: 1},
+		}
+		i, affWon := Pick(views, r, []int{0, 1}, sig, w, 0.05)
+		if views[i].Name != "slow" || !affWon {
+			t.Errorf("got (%s, %v), want (slow, true): the whole prompt cached beats a somewhat faster rival", views[i].Name, affWon)
+		}
+	})
 }
