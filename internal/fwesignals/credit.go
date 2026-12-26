@@ -76,8 +76,11 @@ type signalSlot struct {
 // semantics): the prefill rate as it stands, and the per-stream decode rate
 // for a backend the router sees as busy decoding. Bucket i of decode_tok_s
 // holds the aggregate rate at i+1 concurrent streams, so the per-stream rate
-// is bucket busy's value divided by busy+1; a bucket with no measurement
-// yields no decode rate.
+// is the bucket's value divided by its stream count. A load at or past the
+// deepest measured bucket reads that bucket: the engine has not measured
+// deeper yet, and its deepest measurement is the best grounded estimate — an
+// unknown rate here would make the backend look infinitely fast to the
+// placement scorers.
 func Rates(signals []byte, busy int) (prefill, decode float64) {
 	var body struct {
 		Rates struct {
@@ -95,8 +98,16 @@ func Rates(signals []byte, busy int) (prefill, decode float64) {
 	if bucket < 0 {
 		bucket = 0
 	}
-	if bucket < len(body.Rates.Decode) && body.Rates.Decode[bucket] != nil {
-		decode = *body.Rates.Decode[bucket] / float64(bucket+1)
+	if len(body.Rates.Decode) > 0 {
+		if bucket >= len(body.Rates.Decode) {
+			bucket = len(body.Rates.Decode) - 1
+		}
+		for bucket >= 0 && body.Rates.Decode[bucket] == nil {
+			bucket--
+		}
+		if bucket >= 0 {
+			decode = *body.Rates.Decode[bucket] / float64(bucket+1)
+		}
 	}
 	return prefill, decode
 }

@@ -300,7 +300,7 @@ func TestDecideScorersSkipLongPromptRule(t *testing.T) {
 	big := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, FastPrefill: true}
 	small := View{Name: "small", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1}
 	req := Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000}
-	sig := map[string]BackendSignals{"big": {PrefillTokS: 100}, "small": {PrefillTokS: 10_000}}
+	sig := map[string]BackendSignals{"big": {PrefillTokS: 100, DecodeTokS: 10}, "small": {PrefillTokS: 10_000, DecodeTokS: 5_000}}
 	p := Policy{RejectSlack: 1.25, LongPromptTokens: 16_000, Scorers: &ScorerWeights{Latency: 1}}
 	d := Decide([]View{big, small}, req, p, sig)
 	if d.Action != Route || d.Backend != "small" || d.Reason != ReasonScored {

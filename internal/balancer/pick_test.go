@@ -56,19 +56,19 @@ func TestPick(t *testing.T) {
 			wantAff: true,
 		},
 		{
-			// big's cache is worth 0.4 of its score; small's instant rates are
-			// worth nearly the full latency term: the rival wins by more than
-			// the margin, so the request moves.
+			// big's cache is worth 0.4 of its score; small's instant rates
+			// predict an answer a hundred times sooner: the rival wins by more
+			// than the margin, so the request moves.
 			name:   "cache weight low: the rival wins on the other scorers",
 			req:    Request{PromptTokens: 10_000, NeedTokens: 12_000, UncachedTokens: 2000, Affinity: "big", CachedTokens: 8000},
-			sig:    map[string]BackendSignals{"big": {CachedPrefix: 8000, PrefillTokS: 100}, "small": {PrefillTokS: 1_000_000, DecodeTokS: 1_000_000}},
+			sig:    map[string]BackendSignals{"big": {CachedPrefix: 8000, PrefillTokS: 100, DecodeTokS: 10}, "small": {PrefillTokS: 1_000_000, DecodeTokS: 1_000_000}},
 			w:      ScorerWeights{PrefixCache: 1, Latency: 1},
 			margin: 0.05,
 			want:   "small",
 		},
 		{
-			// Both rates unknown: both latency terms are 0 (score 1 each), so
-			// the cache decides and nothing is guessed.
+			// Both fully unknown: the latency term is 0 for both, so the
+			// cache decides and nothing is guessed.
 			name:    "unknown rates score neutral",
 			req:     Request{PromptTokens: 10_000, NeedTokens: 12_000, Affinity: "big", CachedTokens: 4000},
 			sig:     map[string]BackendSignals{"big": {CachedPrefix: 4000}, "small": {}},
@@ -96,9 +96,9 @@ func TestPick(t *testing.T) {
 			wantAff: true,
 		},
 		{
-			// The rival is better but inside the margin: the conversation
-			// stays where its cache is.
-			name:    "rival inside margin: affinity kept",
+			// Neither backend has both rates: no latency term anywhere, the
+			// scores tie and the conversation stays where its cache is.
+			name:    "no known rates: affinity kept on the tie",
 			req:     Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "big"},
 			sig:     map[string]BackendSignals{"big": {PrefillTokS: 1000}, "small": {PrefillTokS: 1200}},
 			w:       ScorerWeights{Latency: 1},
@@ -107,11 +107,11 @@ func TestPick(t *testing.T) {
 			wantAff: true,
 		},
 		{
-			// The rival is better by more than the margin: the request moves
-			// and the decision is a scored one.
+			// The rival predicts the answer far sooner: the request moves and
+			// the decision is a scored one.
 			name:   "rival beyond margin: affinity left",
 			req:    Request{PromptTokens: 1000, NeedTokens: 9000, UncachedTokens: 1000, Affinity: "big"},
-			sig:    map[string]BackendSignals{"big": {PrefillTokS: 100}, "small": {PrefillTokS: 10_000}},
+			sig:    map[string]BackendSignals{"big": {PrefillTokS: 100, DecodeTokS: 10}, "small": {PrefillTokS: 10_000, DecodeTokS: 5000}},
 			w:      ScorerWeights{Latency: 1},
 			margin: 0.05,
 			want:   "small",
@@ -121,7 +121,7 @@ func TestPick(t *testing.T) {
 			// still keeps the affinity backend, which is then the best score).
 			name:   "zero margin: any better rival moves",
 			req:    Request{PromptTokens: 1000, NeedTokens: 9000, UncachedTokens: 1000, Affinity: "big"},
-			sig:    map[string]BackendSignals{"big": {PrefillTokS: 1000}, "small": {PrefillTokS: 1100}},
+			sig:    map[string]BackendSignals{"big": {PrefillTokS: 1000, DecodeTokS: 100}, "small": {PrefillTokS: 1100, DecodeTokS: 200}},
 			w:      ScorerWeights{Latency: 1},
 			margin: 0,
 			want:   "small",
@@ -160,30 +160,82 @@ func TestPick(t *testing.T) {
 }
 
 func TestScoreZeroWeights(t *testing.T) {
-	if s := score(pickViews()[0], Request{}, BackendSignals{}, ScorerWeights{}); s != 0 {
+	if s := score(pickViews()[0], Request{}, BackendSignals{}, ScorerWeights{}, 0); s != 0 {
 		t.Fatalf("no weights: score %v, want 0", s)
 	}
 }
 
-func TestPredictedLatencyScore(t *testing.T) {
+func TestPredictedSeconds(t *testing.T) {
 	tests := []struct {
 		name string
 		req  Request
 		sig  BackendSignals
 		want float64
+		ok   bool
 	}{
-		{"nothing known: instant baseline", Request{}, BackendSignals{}, 1},
-		{"prefill only", Request{UncachedTokens: 100}, BackendSignals{PrefillTokS: 100}, 0.5},
-		{"decode only", Request{PromptTokens: 100, NeedTokens: 300}, BackendSignals{DecodeTokS: 100}, 1.0 / 3.0},
-		{"both", Request{UncachedTokens: 50, PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 1.0 / 4.0},
-		{"negative uncached clamped", Request{UncachedTokens: -5, PromptTokens: 100, NeedTokens: 300}, BackendSignals{DecodeTokS: 100}, 1.0 / 3.0},
-		{"output clamped to zero", Request{PromptTokens: 300, NeedTokens: 100}, BackendSignals{DecodeTokS: 100}, 1},
+		{"both rates known", Request{UncachedTokens: 50, PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 3, true},
+		{"negative uncached clamped", Request{UncachedTokens: -5, PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 2, true},
+		{"output clamped to zero", Request{UncachedTokens: 300, PromptTokens: 400, NeedTokens: 100}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 6, true},
+		{"prefill unknown", Request{UncachedTokens: 100}, BackendSignals{DecodeTokS: 100}, 0, false},
+		{"decode unknown", Request{UncachedTokens: 100}, BackendSignals{PrefillTokS: 100}, 0, false},
+		{"nothing known", Request{}, BackendSignals{}, 0, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := predictedLatencyScore(tc.req, tc.sig); got != tc.want {
-				t.Fatalf("got %v, want %v", got, tc.want)
+			got, ok := predictedSeconds(tc.req, tc.sig)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got, ok, tc.want, tc.ok)
 			}
 		})
+	}
+}
+
+// The latency scores are relative to the candidate set: an unknown candidate
+// scores exactly as the worst known one — never better — and when no
+// candidate's rates are known the scorer contributes nothing anywhere.
+func TestLatencyScores(t *testing.T) {
+	views := pickViews()
+	w := ScorerWeights{Latency: 1}
+	// 40,000 uncached prompt tokens and a 100-token answer on the reviewer's
+	// repro backend: 40,000/3,000 + 100/100 = 14.33 seconds.
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	measured := BackendSignals{PrefillTokS: 3000, DecodeTokS: 100}
+
+	t.Run("unknown candidate scores as the worst known", func(t *testing.T) {
+		sig := map[string]BackendSignals{"big": {}, "small": measured}
+		got := latencyScores(r, views, []int{0, 1}, sig, w)
+		want := 1 / (1 + 40_000/3000.0 + 100/100.0)
+		if got[0] != want || got[1] != want {
+			t.Fatalf("got %v, want the measured score %v for both candidates", got, want)
+		}
+	})
+	t.Run("no known candidate: nothing contributes", func(t *testing.T) {
+		sig := map[string]BackendSignals{"big": {}, "small": {PrefillTokS: 100}}
+		if got := latencyScores(r, views, []int{0, 1}, sig, w); got[0] != 0 || got[1] != 0 {
+			t.Fatalf("got %v, want 0 for both", got)
+		}
+	})
+	t.Run("latency weight off: nothing computed", func(t *testing.T) {
+		sig := map[string]BackendSignals{"big": {}, "small": measured}
+		if got := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 0}); got[0] != 0 || got[1] != 0 {
+			t.Fatalf("got %v, want 0 for both", got)
+		}
+	})
+}
+
+// The reviewer's repro: with an unknown-rate backend scoring the full
+// instant-latency term it beat the measured 3,000 tok/s backend 0.1111 to
+// 0.0291 on identical everything else. Now an unknown candidate can only tie
+// the measured one, and the tie keeps the earlier candidate.
+func TestPickUnknownNeverBeatsMeasured(t *testing.T) {
+	views := []View{
+		{Name: "measured", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+		{Name: "unmeasured", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+	}
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	sig := map[string]BackendSignals{"measured": {PrefillTokS: 3000, DecodeTokS: 100}}
+	i, _ := Pick(views, r, []int{0, 1}, sig, ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}, 0.05)
+	if views[i].Name != "measured" {
+		t.Errorf("winner %s, want measured: an unknown rate must never score better than a known one", views[i].Name)
 	}
 }

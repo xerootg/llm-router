@@ -35,9 +35,10 @@ func Pick(views []View, r Request, candidates []int, sig map[string]BackendSigna
 	if len(candidates) == 0 {
 		return -1, false
 	}
+	latency := latencyScores(r, views, candidates, sig, w)
 	scored := make([]scoredCandidate, len(candidates))
 	for i, idx := range candidates {
-		scored[i] = scoredCandidate{idx: idx, score: score(views[idx], r, sig[views[idx].Name], w)}
+		scored[i] = scoredCandidate{idx: idx, score: score(views[idx], r, sig[views[idx].Name], w, latency[i])}
 	}
 	sort.SliceStable(scored, func(i, j int) bool {
 		if scored[i].score != scored[j].score {
@@ -66,37 +67,72 @@ func Pick(views []View, r Request, candidates []int, sig map[string]BackendSigna
 
 // score weighs one backend from 0 (worst) to 1 (best). A scorer with no
 // usable signal contributes 0, but its weight still divides: scores stay
-// comparable across backends even when they know different amounts.
-func score(v View, r Request, s BackendSignals, w ScorerWeights) float64 {
+// comparable across backends even when they know different amounts. latency
+// is the candidate's latency score as computed across the whole candidate set
+// (latencyScores); it is passed in because no candidate's latency can be
+// scored on its own.
+func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64) float64 {
 	total := w.Total()
 	if total <= 0 {
 		return 0
 	}
-	var cache, queue, latency float64
+	var cache, queue float64
 	if w.PrefixCache > 0 {
 		cache = min(float64(s.CachedPrefix)/max(float64(r.PromptTokens), 1), 1)
 	}
 	if w.Queue > 0 {
 		queue = float64(s.FreeSlots) / float64(s.FreeSlots+s.BusySlots+1)
 	}
-	if w.Latency > 0 {
-		latency = predictedLatencyScore(r, s)
-	}
 	return (w.PrefixCache*cache + w.Queue*queue + w.Latency*latency) / total
 }
 
-// predictedLatencyScore turns the estimated time to a finished answer into a
-// 0..1 score (1 for instant). Only the rates the backend reports enter the
-// estimate; unknown ones contribute nothing rather than a guess.
-func predictedLatencyScore(r Request, s BackendSignals) float64 {
-	seconds := 0.0
-	if s.PrefillTokS > 0 {
-		uncached := max(r.UncachedTokens, 0)
-		seconds += float64(uncached) / s.PrefillTokS
+// latencyScores scores the predicted latency of every candidate relative to
+// the other candidates of the decision, from the rates they report. A backend
+// whose prefill or decode rate is unknown can only be placed by guessing, and
+// a guess would beat every measured rate: an unknown candidate therefore gets
+// the latency score of the worst fully known candidate — never a better one —
+// and when no candidate's rates are known the latency scorer contributes
+// nothing anywhere. A partly known backend is as unusable for prediction as a
+// fully unknown one, because the missing rate is the one that dominates (a
+// prefill-less estimate ignores the prompt, a decode-less one the answer).
+// The result is one score per candidates index.
+func latencyScores(r Request, views []View, candidates []int, sig map[string]BackendSignals, w ScorerWeights) []float64 {
+	scores := make([]float64, len(candidates))
+	if w.Latency <= 0 {
+		return scores
 	}
-	if s.DecodeTokS > 0 {
-		output := max(r.NeedTokens-r.PromptTokens, 0)
-		seconds += float64(output) / s.DecodeTokS
+	seconds := make([]float64, len(candidates))
+	known := make([]bool, len(candidates))
+	worst := 0.0
+	anyKnown := false
+	for i, idx := range candidates {
+		seconds[i], known[i] = predictedSeconds(r, sig[views[idx].Name])
+		if known[i] {
+			anyKnown = true
+			worst = max(worst, seconds[i])
+		}
 	}
-	return 1 / (1 + seconds)
+	if !anyKnown {
+		return scores
+	}
+	for i := range candidates {
+		s := seconds[i]
+		if !known[i] {
+			s = worst
+		}
+		scores[i] = 1 / (1 + s)
+	}
+	return scores
+}
+
+// predictedSeconds estimates the seconds until a finished answer on a backend
+// with the given signals, from the rates it reports. ok reports whether both
+// rates are known.
+func predictedSeconds(r Request, s BackendSignals) (seconds float64, ok bool) {
+	if s.PrefillTokS <= 0 || s.DecodeTokS <= 0 {
+		return 0, false
+	}
+	uncached := max(r.UncachedTokens, 0)
+	output := max(r.NeedTokens-r.PromptTokens, 0)
+	return float64(uncached)/s.PrefillTokS + float64(output)/s.DecodeTokS, true
 }

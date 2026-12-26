@@ -319,8 +319,10 @@ func mustJSON(v any) string {
 }
 
 // Rates reads the prefill figure and the per-stream decode rate of the bucket
-// for the backend's current load; buckets without a measurement yield no
-// decode rate.
+// for the backend's current load. A bucket without a measurement yields no
+// decode rate; a load deeper than any measured bucket reads the deepest
+// measured one, because an unknown rate would make the backend look
+// infinitely fast to the placement scorers.
 func TestRates(t *testing.T) {
 	body := []byte(`{"schema_version":3,"rates":{"prefill_tok_s":912.4,"decode_tok_s":[14.8,19.0,null]}}`)
 	if prefill, decode := Rates(body, 0); prefill != 912.4 || decode != 14.8 {
@@ -329,14 +331,21 @@ func TestRates(t *testing.T) {
 	if prefill, decode := Rates(body, 1); prefill != 912.4 || decode != 9.5 {
 		t.Errorf("one busy slot: prefill %v decode %v, want 912.4 and 9.5 (19.0 over 2 streams)", prefill, decode)
 	}
-	if _, decode := Rates(body, 2); decode != 0 {
-		t.Errorf("a bucket without a measurement must yield no decode rate, got %v", decode)
+	// A null bucket falls back to the deepest measured one: the decode term
+	// must not vanish while any measurement exists.
+	if _, decode := Rates(body, 2); decode != 9.5 {
+		t.Errorf("a null bucket: decode %v, want the deepest measured bucket's 9.5", decode)
 	}
-	if _, decode := Rates(body, 9); decode != 0 {
-		t.Errorf("beyond the measured buckets must yield no decode rate, got %v", decode)
+	// Busy past the measured buckets: the deepest measurement is the best
+	// grounded estimate, so the decode term must not vanish.
+	if _, decode := Rates(body, 9); decode != 9.5 {
+		t.Errorf("beyond the measured buckets: decode %v, want the deepest measured bucket's 9.5", decode)
 	}
 	if prefill, _ := Rates([]byte(`{"rates":{"prefill_tok_s":null,"decode_tok_s":[]}}`), 0); prefill != 0 {
 		t.Errorf("a null prefill figure must read as unknown, got %v", prefill)
+	}
+	if _, decode := Rates([]byte(`{"rates":{"prefill_tok_s":912.4,"decode_tok_s":[null,null]}}`), 1); decode != 0 {
+		t.Errorf("no measured bucket at all must read as unknown, got %v", decode)
 	}
 	if prefill, decode := Rates([]byte(`not json`), 0); prefill != 0 || decode != 0 {
 		t.Errorf("a malformed body must read as unknown, got %v and %v", prefill, decode)
