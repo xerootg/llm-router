@@ -146,12 +146,16 @@ type Placement struct {
 	// score is the weighted average over the configured scorers. Known scorers:
 	//
 	//   prefix_cache — how much of this request's prompt the backend's prompt
-	//     cache plausibly holds already (from prompt-cache affinity).
+	//     cache plausibly holds already (from prompt-cache affinity, or from
+	//     the engine's own report on a backend with signals: fwe).
 	//   queue — the backend's live capacity picture: free slots against busy
 	//     ones.
-	//   latency — the predicted time to first token plus decode time, from the
-	//     prefill and decode rates the router has observed at that backend
-	//     (0 while nothing has been observed there yet).
+	//   latency — the predicted time to a finished answer, from the prefill
+	//     and decode rates the router has observed at that backend. The score
+	//     is relative to the decision's candidates: the fastest candidate
+	//     scores 1 and one predicted to take ten times longer scores 0.1. An
+	//     unknown rate scores as the worst measured candidate of the decision;
+	//     with no measured candidate the scorer contributes 0 for everyone.
 	Scorers map[string]float64 `yaml:"scorers"`
 	// AffinityMargin is how much better a non-affinity candidate's score must
 	// be (as a fraction of the full score range) before a request leaves the
@@ -162,10 +166,11 @@ type Placement struct {
 	AffinityMargin float64 `yaml:"affinity_margin"`
 	// SignalsSaltEnv names the environment variable holding the fleet salt for
 	// the fwe signal source (§Fleet salt of the scheduler-signals contract).
-	// The salt is trimmed; an unset variable or one that is blank after
-	// trimming refuses to start, because a router that salts differently from
-	// the servers would match no cache ever. Leave the field unset for
-	// unsalted fleets.
+	// If the field is set, the variable must resolve to a non-blank value
+	// after trimming (the router refuses to start otherwise), because a router
+	// that salts differently from the servers would match no cache ever.
+	// Leave the field unset for unsalted fleets: a fleet with no salt is
+	// valid, and its chains are computed unkeyed.
 	SignalsSaltEnv string `yaml:"signals_salt_env"`
 	// SignalsSalt is the trimmed fleet salt, resolved from SignalsSaltEnv.
 	SignalsSalt string `yaml:"-"`

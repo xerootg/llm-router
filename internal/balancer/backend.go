@@ -238,8 +238,9 @@ func (b *backend) endpoint(path string) string {
 const signalsPath = "/fwe/v1/signals"
 
 // pollSignals fetches the backend's scheduler-signals body verbatim. The
-// reader decides what the body says (fwesignals.Credit and fwesignals.Rates);
-// a poll here only moves bytes and refuses anything but a 200.
+// poll loop parses it once (fwesignals.Parse) and the readers decide what
+// the parsed body says (fwesignals.Credit and fwesignals.Rates); a poll here
+// only moves bytes and refuses anything but a 200.
 func (b *backend) pollSignals(ctx context.Context, client *http.Client) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.Capacity.PollTimeout.D())
 	defer cancel()

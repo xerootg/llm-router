@@ -69,7 +69,8 @@ func Pick(views []View, r Request, candidates []int, sig map[string]BackendSigna
 // usable signal contributes 0, but its weight still divides: scores stay
 // comparable across backends even when they know different amounts. latency
 // is the candidate's latency score as computed across the whole candidate set
-// (latencyScores); it is passed in because no candidate's latency can be
+// (latencyScores) — an unknown rate there scores as the worst measured
+// candidate, not 0 — and is passed in because no candidate's latency can be
 // scored on its own.
 func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64) float64 {
 	total := w.Total()

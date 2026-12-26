@@ -173,23 +173,30 @@ A backend with `signals: fwe` polls `GET /fwe/v1/signals` (the fwe scheduler-sig
 schema version 3) every `capacity.poll_interval`. The engine publishes, per slot, the hash chain of
 the conversation it holds and how many of its prompt tokens are cache-resident. The router hashes
 the request body the same way (BLAKE3 over the RFC 8785 canonical JSON of the parsed messages and
-tools, seeded by the thinking-control settings), so a chain match means the engine will really
-reuse those tokens. Credit is only given when a slot's whole published hash sequence is a prefix of
-the request's chain and the slot reports `reuse: full_resident_prefix`, and never more than the
-slot's `cached_tokens`; a busy slot, a draining engine, a request with thinking preservation off, a
-non-canonical number in the request text, or any unknown field earns nothing. The same body
+tools, seeded by the thinking-control settings), so a chain match is the engine's own report that
+it still holds those tokens. Credit is only given when a slot's whole published hash sequence is a
+prefix of the request's chain and the slot reports `reuse: full_resident_prefix`, never more than
+the slot's `cached_tokens`, and never for a slot the router granted a request on since the body's
+poll started — the poll could not have seen the request take it — until a body polled after the
+grant arrives. A draining engine (or one that does not say whether it drains), a body that repeats
+a key or carries a known one with the wrong type (dropped like a failed poll), a request with
+thinking preservation off, and a non-canonical number in the request text (which leaves the
+request without a chain) earn nothing; fields the router does not know are skipped. The same body
 supplies engine-measured prefill and decode rates for the `latency` scorer.
 
 While the signals poll fails, the backend keeps no signals at all: no cache credit and no rates,
-until the next successful poll. `signals_age_ms` in `/status` shows how old the last successful
-poll is (fwe backends only).
+until the next successful poll. The same drop happens when the backend's health changes or a
+request to it fails to connect: a restarted process holds no cache, and a failing one cannot be
+trusted. `signals_age_ms` in `/status` shows how old the last successful poll is (fwe backends
+only).
 
 `placement.signals_salt_env` optionally names an env var holding a fleet-wide salt shared with the
 engines' signal publishing; with it set, request chains are hashed with that salt keyed, matching
-engines configured with the same salt. The env var must resolve to a non-blank value when any
-backend sets `signals: fwe` (the router refuses to start otherwise), and every backend with
-`signals: fwe` requires `placement.scorers` to be configured — the signals feed the scorers and
-nothing else.
+engines configured with the same salt. If the field is set, the env var must resolve to a
+non-blank value (the router refuses to start otherwise), because a router that salts differently
+from the servers would match no cache ever; a fleet that leaves the field unset chains unsalted.
+Every backend with `signals: fwe` requires `placement.scorers` to be configured — the signals
+feed the scorers and nothing else.
 
 ## Admin port
 
