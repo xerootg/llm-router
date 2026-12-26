@@ -126,13 +126,17 @@ func latencyScores(r Request, views []View, candidates []int, sig map[string]Bac
 }
 
 // predictedSeconds estimates the seconds until a finished answer on a backend
-// with the given signals, from the rates it reports. ok reports whether both
+// with the given signals, from the rates it reports. The prefill work is the
+// prompt the backend itself does not hold: its own reported cache credit for
+// an fwe engine, the affinity estimate for the backend that served the
+// conversation last, and the whole prompt for everyone else — never one
+// backend's cache discount spread over the others. ok reports whether both
 // rates are known.
 func predictedSeconds(r Request, s BackendSignals) (seconds float64, ok bool) {
 	if s.PrefillTokS <= 0 || s.DecodeTokS <= 0 {
 		return 0, false
 	}
-	uncached := max(r.UncachedTokens, 0)
+	uncached := max(float64(r.PromptTokens-s.CachedPrefix), 0)
 	output := max(r.NeedTokens-r.PromptTokens, 0)
-	return float64(uncached)/s.PrefillTokS + float64(output)/s.DecodeTokS, true
+	return uncached/s.PrefillTokS + float64(output)/s.DecodeTokS, true
 }

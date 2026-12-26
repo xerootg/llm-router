@@ -173,9 +173,9 @@ func TestPredictedSeconds(t *testing.T) {
 		want float64
 		ok   bool
 	}{
-		{"both rates known", Request{UncachedTokens: 50, PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 3, true},
-		{"negative uncached clamped", Request{UncachedTokens: -5, PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 2, true},
-		{"output clamped to zero", Request{UncachedTokens: 300, PromptTokens: 400, NeedTokens: 100}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 6, true},
+		{"both rates known, own cache credited", Request{PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 50}, 3, true},
+		{"cache larger than prompt clamped", Request{PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 150}, 2, true},
+		{"output clamped to zero", Request{PromptTokens: 300, NeedTokens: 100}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 6, true},
 		{"prefill unknown", Request{UncachedTokens: 100}, BackendSignals{DecodeTokS: 100}, 0, false},
 		{"decode unknown", Request{UncachedTokens: 100}, BackendSignals{PrefillTokS: 100}, 0, false},
 		{"nothing known", Request{}, BackendSignals{}, 0, false},
@@ -221,6 +221,28 @@ func TestLatencyScores(t *testing.T) {
 			t.Fatalf("got %v, want 0 for both", got)
 		}
 	})
+}
+
+// The reviewer's repro: a backend's cache discount is its own. The affinity
+// backend holds 50,000 cached tokens of a 51,000-token prompt; the rival
+// holds nothing and must prefill all 51,000 — not the 1,000-token growth the
+// shared affinity estimate would have lent it.
+func TestLatencyPerBackendUncached(t *testing.T) {
+	views := pickViews()
+	r := Request{PromptTokens: 51_000, NeedTokens: 51_100, Affinity: "big", CachedTokens: 50_000, UncachedTokens: 1000}
+	sig := map[string]BackendSignals{
+		"big":   {CachedPrefix: 50_000, PrefillTokS: 5_000, DecodeTokS: 100},
+		"small": {PrefillTokS: 300, DecodeTokS: 100},
+	}
+	got := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 1})
+	wantBig := 1 / (1 + 1000/5000.0 + 100/100.0)
+	wantSmall := 1 / (1 + 51_000/300.0 + 100/100.0)
+	if got[0] != wantBig {
+		t.Errorf("affinity backend score %v, want %v (1,000 uncached on its own cache)", got[0], wantBig)
+	}
+	if got[1] != wantSmall {
+		t.Errorf("rival score %v, want %v (the whole 51,000-token prompt to prefill)", got[1], wantSmall)
+	}
 }
 
 // The reviewer's repro: with an unknown-rate backend scoring the full

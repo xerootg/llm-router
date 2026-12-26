@@ -77,7 +77,9 @@ type Request struct {
 	Affinity string
 	// UncachedTokens is the estimated prompt work that the affinity backend's
 	// cache does not cover: the whole prompt with no affinity entry, else the
-	// growth since the conversation's last request.
+	// growth since the conversation's last request. Only the long-prompt rule
+	// reads it; the latency scorer works per backend from CachedPrefix
+	// instead, because every other backend must prefill the whole prompt.
 	UncachedTokens int
 	// Exclude lists backends that already refused this request's connection.
 	Exclude map[string]bool
