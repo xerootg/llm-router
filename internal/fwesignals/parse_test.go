@@ -258,7 +258,10 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 		{"invalid UTF-8 byte in a skipped field", `"state":"idle"`, "\"state\":\"id\xffle\""},
 		{"lone high surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\ud800le"`},
 		{"lone low surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\udc00le"`},
-		{"high surrogate followed by a non-surrogate escape", `"state":"idle"`, `"state":"\ud800A"`},
+		{"high surrogate followed by a plain character", `"state":"idle"`, `"state":"\ud800A"`},
+		// Split in two so the escape stays an escape: written whole, it was
+		// decoded to a plain character on the way into this file.
+		{"high surrogate followed by a non-surrogate escape", `"state":"idle"`, `"state":"\ud800\u00` + `41"`},
 		{"lone surrogate escape in an unknown key", `"queue_depth":0`, `"queue_depth":0,"x\ud800":1`},
 	}
 	for _, r := range refused {
@@ -272,8 +275,11 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 			}
 		})
 	}
-	// A proper surrogate pair, and a literal non-ASCII character, are valid.
-	for _, ok := range []string{`"state":"😀"`, `"state":"idlé"`} {
+	// A proper surrogate pair escape, a literal non-BMP character and a literal
+	// non-ASCII character are valid. The escape is split in two so it stays an
+	// escape: written whole, it was decoded to the literal character on the way
+	// into this file.
+	for _, ok := range []string{`"state":"\ud83d\u` + `de00"`, `"state":"😀"`, `"state":"idlé"`} {
 		body := strings.Replace(good, `"state":"idle"`, ok, 1)
 		s, err := Parse([]byte(body))
 		if err != nil {
