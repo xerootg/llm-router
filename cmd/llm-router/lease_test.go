@@ -478,6 +478,10 @@ func TestLeaseCLI(t *testing.T) {
 	if code := runLease(append([]string{"wait", "-backend", "b0", "-timeout", "2s"}, addr...), getenv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "drained") {
 		t.Fatalf("wait: code %d out %q err %q", code, out.String(), errBuf.String())
 	}
+	// The box is down for its maintenance, so after the release b0 stays
+	// returning (its health checks fail) for as long as the checks below
+	// need: a healthy box returns after Rise checks, within milliseconds here.
+	a.healthy.Store(false)
 	out.Reset()
 	if code := runLease(append([]string{"release", "-backend", "b0", "-holder", "agent"}, addr...), getenv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "returning") {
 		t.Fatalf("release: code %d out %q err %q", code, out.String(), errBuf.String())
