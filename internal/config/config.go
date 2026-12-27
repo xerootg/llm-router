@@ -136,6 +136,14 @@ type LongPrompt struct {
 	Tokens int `yaml:"tokens"`
 }
 
+// defaultExpectedOutputTokens seeds the expected answer length before the
+// router has streamed any answer back. It is a judgement, not a measurement:
+// a few paragraphs of prose or a short code edit, far below the output caps
+// clients usually send, so the first predictions are dominated by the prompt
+// work the backends differ in rather than by a cap no answer reaches. The
+// average replaces it as answers are observed.
+const defaultExpectedOutputTokens = 512
+
 // Placement configures how a non-priority request is placed once the backends
 // that can hold it are known: the candidate set is filtered by capacity, each
 // candidate is scored with weighted scorers, and the best score wins. An empty
@@ -150,10 +158,14 @@ type Placement struct {
 	//     the engine's own report on a backend with signals: fwe).
 	//   queue — the backend's live capacity picture: free slots against busy
 	//     ones.
-	//   latency — the predicted time to a finished answer, from the prefill
-	//     and decode rates the router has observed at that backend. The score
-	//     is relative to the decision's candidates: the fastest candidate
-	//     scores 1 and one predicted to take ten times longer scores 0.1. A
+	//   latency — the predicted seconds to a finished answer of the expected
+	//     length (see ExpectedOutputTokens), from the prefill and decode rates
+	//     the router has observed at that backend. Each backend is predicted
+	//     to prefill only the prompt its own cache does not hold, so the
+	//     latency scorer already counts the cache: prefix_cache and latency
+	//     must not both be weighted. The score is relative to the decision's
+	//     candidates: the fastest candidate scores 1 and one predicted to take
+	//     ten times longer scores 0.1. A
 	//     candidate without both rates measured scores 0 (with no measured
 	//     candidate, every candidate scores 0), and on an exact tie of the
 	//     total score a measured candidate beats an unmeasured one whatever
@@ -166,6 +178,16 @@ type Placement struct {
 	// value such as 0.001 to move on almost any better score. Only read when
 	// scorers are configured.
 	AffinityMargin float64 `yaml:"affinity_margin"`
+	// ExpectedOutputTokens seeds the router-wide average answer length the
+	// latency scorer predicts with (default 512). The average follows the
+	// answers the router streams back: each successful text/event-stream
+	// answer counts its data events less the framing ones, the same count
+	// the decode-rate measurement uses, so its unit is streamed events
+	// (one per token on llama-server). Non-streamed answers teach it
+	// nothing. A request's expected length is this average capped by its own
+	// output limit (max_tokens, or estimate.default_max_tokens when it sets
+	// none). Only read when the latency scorer is weighted.
+	ExpectedOutputTokens int `yaml:"expected_output_tokens"`
 	// SignalsSaltEnv names the environment variable holding the fleet salt for
 	// the fwe signal source (§Fleet salt of the scheduler-signals contract).
 	// If the field is set, the variable must resolve to a non-blank value
@@ -416,6 +438,9 @@ func (c *Config) applyDefaults() {
 	if c.Placement.Scorers != nil && c.Placement.AffinityMargin == 0 {
 		c.Placement.AffinityMargin = 0.05
 	}
+	if c.Placement.ExpectedOutputTokens == 0 {
+		c.Placement.ExpectedOutputTokens = defaultExpectedOutputTokens
+	}
 	if c.Maintenance.MaxTTL == 0 {
 		c.Maintenance.MaxTTL = Duration(4 * time.Hour)
 	}
@@ -553,6 +578,14 @@ func (c *Config) validate() error {
 	}
 	if c.Placement.AffinityMargin < 0 || c.Placement.AffinityMargin > 1 {
 		errs = append(errs, errors.New("placement.affinity_margin must be in [0, 1]"))
+	}
+	if c.Placement.Scorers["prefix_cache"] > 0 && c.Placement.Scorers["latency"] > 0 {
+		errs = append(errs, errors.New("placement.scorers: prefix_cache and latency must not both be weighted: "+
+			"the latency scorer already counts each backend's cached prefix as prefill time saved, "+
+			"so weighting prefix_cache as well counts the same cache twice; drop prefix_cache, or drop latency"))
+	}
+	if c.Placement.ExpectedOutputTokens < 0 {
+		errs = append(errs, errors.New("placement.expected_output_tokens must be >= 0"))
 	}
 	wantScorers := false
 	for i := range c.Backends {

@@ -149,13 +149,15 @@ func latencyScores(r Request, views []View, candidates []int, sig map[string]Bac
 // prompt the backend itself does not hold: its own reported cache credit for
 // an fwe engine, the affinity estimate for the backend that served the
 // conversation last, and the whole prompt for everyone else — never one
-// backend's cache discount spread over the others. ok reports whether both
-// rates are known.
+// backend's cache discount spread over the others. The decode work is the
+// expected answer length capped by the request's output limit: the cap alone
+// would let a generous max_tokens decide the placement by a length no answer
+// reaches. ok reports whether both rates are known.
 func predictedSeconds(r Request, s BackendSignals) (seconds float64, ok bool) {
 	if s.PrefillTokS <= 0 || s.DecodeTokS <= 0 {
 		return 0, false
 	}
 	uncached := max(float64(r.PromptTokens-s.CachedPrefix), 0)
-	output := max(r.NeedTokens-r.PromptTokens, 0)
+	output := max(min(r.ExpectedOutputTokens, r.NeedTokens-r.PromptTokens), 0)
 	return uncached/s.PrefillTokS + float64(output)/s.DecodeTokS, true
 }

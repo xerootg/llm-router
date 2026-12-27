@@ -728,6 +728,11 @@ func TestDecodeSpeedRecorded(t *testing.T) {
 	if !strings.Contains(r.logs.b.String(), `"decode_events":48`) {
 		t.Fatalf("request log has no decode_events 48: %s", r.logs.b.String())
 	}
+	// The same 46 answer events feed the expected answer length: a tenth
+	// of the way from the default 512, to 465.4.
+	if got := r.bal.Status().ExpectedOutputTokens; got != 465 {
+		t.Fatalf("expected answer length %d after one 46-event answer, want 465", got)
+	}
 }
 
 // Short streams and answers that do not stream carry no speed: too few

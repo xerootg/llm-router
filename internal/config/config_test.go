@@ -247,3 +247,48 @@ func TestPlacementConfigErrors(t *testing.T) {
 		}
 	}
 }
+
+// The latency scorer already counts each backend's cached prefix as prefill
+// time saved: a config that also weights prefix_cache counts the same cache
+// twice and is refused, with an error that names both keys and says why.
+func TestPlacementRefusesCacheCountedTwice(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	_, err := Parse([]byte("placement: {scorers: {prefix_cache: 10, queue: 1, latency: 1}}\n"+backends), env(nil), os.ReadFile)
+	if err == nil {
+		t.Fatal("prefix_cache and latency both weighted parsed, want an error")
+	}
+	for _, want := range []string{"prefix_cache", "latency", "twice"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	// Either one alone is fine.
+	for _, y := range []string{"placement: {scorers: {prefix_cache: 10, queue: 1}}", "placement: {scorers: {queue: 2, latency: 1}}"} {
+		if _, err := Parse([]byte(y+"\n"+backends), env(nil), os.ReadFile); err != nil {
+			t.Errorf("%q: %v", y, err)
+		}
+	}
+}
+
+// expected_output_tokens defaults to 512, keeps an explicit value, and
+// refuses a negative one.
+func TestPlacementExpectedOutputTokens(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	c, err := Parse([]byte("placement: {scorers: {queue: 2, latency: 1}}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.ExpectedOutputTokens != 512 {
+		t.Errorf("default expected_output_tokens = %d, want 512", c.Placement.ExpectedOutputTokens)
+	}
+	c, err = Parse([]byte("placement: {scorers: {queue: 2, latency: 1}, expected_output_tokens: 2000}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.ExpectedOutputTokens != 2000 {
+		t.Errorf("expected_output_tokens = %d, want 2000", c.Placement.ExpectedOutputTokens)
+	}
+	if _, err := Parse([]byte("placement: {scorers: {latency: 1}, expected_output_tokens: -1}\n"+backends), env(nil), os.ReadFile); err == nil {
+		t.Error("a negative expected_output_tokens parsed, want an error")
+	}
+}

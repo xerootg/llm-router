@@ -464,6 +464,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		}
 		if rerr == io.EOF {
 			if streamed {
+				// The whole answer arrived: its length, in the same events
+				// the decode speed counts, feeds the answer length the
+				// latency scorer expects.
+				lease.RecordAnswer(max(events.n-framingEvents, 0))
 				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
 					lease.RecordTiming(0, tokPerSec)

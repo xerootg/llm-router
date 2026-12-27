@@ -152,18 +152,31 @@ about. Known scorers:
   everything else with 0. A backend with `signals: fwe` (below) is credited from the engine's own
   report instead.
 - `queue` — the live capacity picture: free slots against busy ones.
-- `latency` — the predicted time to a finished answer, from the prefill and decode rates the router
-  has observed at that backend (an EWMA over its own measurements of finished requests, fed by
-  response timing); a backend with `signals: fwe` reports engine-measured rates instead, and the
-  router does not mix in its own samples there. The score is relative to the candidates of the
+- `latency` — the predicted seconds to a finished answer of the expected length, from the prefill
+  and decode rates the router has observed at that backend (an EWMA over its own measurements of
+  finished requests, fed by response timing); a backend with `signals: fwe` reports engine-measured
+  rates instead, and the router does not mix in its own samples there. Each backend is predicted to
+  prefill only the prompt its own cache does not hold (the same cache `prefix_cache` would weigh),
+  and to decode the expected answer length: a router-wide average of the answers it has streamed
+  back, seeded from `placement.expected_output_tokens` (default 512) and capped by the request's own
+  `max_tokens` (or `estimate.default_max_tokens`). The average is counted in streamed events (data
+  events less framing, one per token on llama-server), the unit the decode rate is learned in;
+  answers that do not stream teach it nothing. The score is relative to the candidates of the
   decision: the fastest candidate scores 1 and one predicted to take ten times longer scores 0.1,
-  so a difference in seconds keeps its weight at every scale. Each backend is predicted to prefill
-  only the prompt its own cache does not hold. A backend without both rates measured — never
+  so the ratio of two predictions keeps its weight at every scale. A backend without both rates measured — never
   measured, or a signals body that failed to arrive — scores 0 on latency, and on an exact tie of
   the total score a measured backend beats an unmeasured one whatever the configured order. An
   unmeasured backend can win only through the other scorers: the `queue` term is below 1, so it can
   outweigh a measured rival's latency score only when `queue` weighs more than `latency`. When no
   candidate is measured, the scorer contributes nothing and the other scorers decide.
+
+`latency` already counts each backend's cache as prefill time saved, so `prefix_cache` and `latency`
+must not both be weighted: the router refuses such a config at load time. Weighting `prefix_cache`
+on top would count the same cache twice and keep a conversation on a much slower backend for a few
+percent of cached prompt. With rates to measure, weight `queue` and `latency` (the example uses
+`queue: 2, latency: 1`, so that a backend with no measured rates yet still gets requests when it is
+mostly idle and the measured ones are mostly busy); `prefix_cache` is for a fleet that does not
+weight `latency`.
 
 `placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
 leaves the backend whose cache holds its conversation prefix.
@@ -221,7 +234,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends, `expected_output_tokens` (the answer length the latency scorer expects now) |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |

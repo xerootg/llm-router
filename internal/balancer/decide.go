@@ -71,8 +71,14 @@ type Request struct {
 	// PromptTokens is the estimated prompt size.
 	PromptTokens int
 	// NeedTokens is prompt plus output: the slot context the request wants.
+	// Its output part is the request's output cap (max_tokens, or the
+	// configured default), not the answer length to expect.
 	NeedTokens int
-	Priority   bool
+	// ExpectedOutputTokens is the answer length the latency scorer expects
+	// before the request's own cap applies: the router-wide average of the
+	// answers it has streamed back, seeded from the configuration.
+	ExpectedOutputTokens int
+	Priority             bool
 	// Affinity is the backend that last served this conversation ("" if none).
 	Affinity string
 	// UncachedTokens is the estimated prompt work that the affinity backend's

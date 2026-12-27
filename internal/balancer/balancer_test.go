@@ -845,3 +845,26 @@ func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
 		t.Fatalf("passthrough taught: %+v", sig["big"])
 	}
 }
+
+// The expected answer length starts at placement.expected_output_tokens and
+// follows the answers leases report; a passthrough lease teaches nothing.
+// Requests carry the current figure for the latency scorer to cap.
+func TestAnswerLengthAverage(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	if got := b.request(Ask{PromptTokens: 100, NeedTokens: 200}, b.now()).ExpectedOutputTokens; got != 512 {
+		t.Fatalf("seeded expected length %d, want 512", got)
+	}
+	l := acquire(t, b, Ask{PromptTokens: 100, NeedTokens: 200})
+	l.RecordAnswer(1512)
+	l.Release(true)
+	// One answer moves the average a tenth of the way: 512 + (1512-512)/10.
+	if got := b.request(Ask{PromptTokens: 100, NeedTokens: 200}, b.now()).ExpectedOutputTokens; got != 612 {
+		t.Fatalf("expected length after one answer %d, want 612", got)
+	}
+	p := acquire(t, b, Ask{Passthrough: true})
+	p.RecordAnswer(100_000)
+	p.Release(true)
+	if got := b.Status().ExpectedOutputTokens; got != 612 {
+		t.Fatalf("expected length after a passthrough answer %d, want 612 (unchanged)", got)
+	}
+}

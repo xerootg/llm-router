@@ -74,7 +74,7 @@ func conversation(t *testing.T, text string) ([]byte, []string) {
 const fweOnlyYAML = `
 queue: {max_size: 3, timeout: 200ms}
 placement:
-  scorers: {prefix_cache: 10, queue: 1, latency: 1}
+  scorers: {queue: 2, latency: 1}
 backends:
   - name: fweone
     url: http://backend-b.example:8080

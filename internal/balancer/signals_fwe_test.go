@@ -44,7 +44,7 @@ func storeFwe(t *testing.T, b *Balancer, name string, body []byte, pollStart tim
 const fweScorerYAML = `
 queue: {max_size: 3, timeout: 200ms}
 placement:
-  scorers: {prefix_cache: 10, queue: 1, latency: 1}
+  scorers: {queue: 2, latency: 1}
 backends:
   - name: plain
     url: http://backend-a.example:8080
@@ -156,7 +156,7 @@ func TestFweSignalsLoopStoresAndDrops(t *testing.T) {
 	yaml := fmt.Sprintf(`
 queue: {max_size: 3, timeout: 200ms}
 placement:
-  scorers: {prefix_cache: 10, queue: 1, latency: 1}
+  scorers: {queue: 2, latency: 1}
 backends:
   - name: fweone
     url: %s
@@ -221,7 +221,7 @@ func TestFweSignalsLoopDropsUnparsableBody(t *testing.T) {
 	yaml := fmt.Sprintf(`
 queue: {max_size: 3, timeout: 200ms}
 placement:
-  scorers: {prefix_cache: 10, queue: 1, latency: 1}
+  scorers: {queue: 2, latency: 1}
 backends:
   - name: fweone
     url: %s

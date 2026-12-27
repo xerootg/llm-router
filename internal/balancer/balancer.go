@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"sync"
@@ -90,6 +91,28 @@ func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
 	l.b.RecordSample(l.Backend, s)
 }
 
+// RecordAnswer reports the length of a successful streamed answer in
+// streamed events (data events less framing), so the latency scorer expects
+// answers as long as the ones the router actually streams. Passthrough
+// requests are ignored.
+func (l *Lease) RecordAnswer(events int) {
+	if !l.tracked || events < 0 {
+		return
+	}
+	l.b.recordAnswer(events)
+}
+
+// answerAlpha is the weight of each new answer in the answer-length average.
+// Answer lengths vary far more from one request to the next than rates do,
+// so it moves slower than the rate averages.
+const answerAlpha = 0.1
+
+func (b *Balancer) recordAnswer(events int) {
+	b.mu.Lock()
+	b.answerTokens = b.answerTokens*(1-answerAlpha) + float64(events)*answerAlpha
+	b.mu.Unlock()
+}
+
 type grant struct {
 	lease *Lease
 	dec   Decision
@@ -121,6 +144,12 @@ type Balancer struct {
 	// fwe is the signals source when any backend publishes the fwe
 	// scheduler-signals contract; its poll loops run from Run. nil otherwise.
 	fwe *fweSignals
+	// answerTokens is the router-wide average length of the answers it has
+	// streamed back, in streamed events, seeded from
+	// placement.expected_output_tokens. One average for the whole fleet:
+	// answer length belongs to the workload, and an average per backend would
+	// make the backend that happened to get the long answers look slower.
+	answerTokens float64
 
 	// Maintenance lease state (see lease.go). maintWake is replaced (closed
 	// and remade) whenever any lease changes, so waiters can select on it.
@@ -160,6 +189,7 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
 		maintMinFree: cfg.Maintenance.FreeSlots(),
 		maintWake:    make(chan struct{}),
+		answerTokens: float64(cfg.Placement.ExpectedOutputTokens),
 	}
 	if !*cfg.Affinity.Enabled {
 		b.aff = newAffinityCache(0, 0)
@@ -530,6 +560,8 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 		Affinity:     be,
 		Exclude:      a.Exclude,
 		Chain:        a.Chain,
+		// The latency scorer caps this by the request's own output limit.
+		ExpectedOutputTokens: int(math.Round(b.answerTokens)),
 	}
 	if last > 0 {
 		r.UncachedTokens = max(a.PromptTokens-last, 0)
@@ -796,6 +828,9 @@ type Status struct {
 	QueuePriority   int             `json:"queue_priority"`
 	QueueNormal     int             `json:"queue_normal"`
 	AffinityEntries int             `json:"affinity_entries"`
+	// ExpectedOutputTokens is the answer length the latency scorer currently
+	// expects, in streamed events, before a request's own cap applies.
+	ExpectedOutputTokens int `json:"expected_output_tokens"`
 }
 
 // Status returns a snapshot of the router state.
@@ -846,5 +881,6 @@ func (b *Balancer) Status() Status {
 		}
 	}
 	s.AffinityEntries = b.aff.len()
+	s.ExpectedOutputTokens = int(math.Round(b.answerTokens))
 	return s
 }

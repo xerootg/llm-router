@@ -382,15 +382,17 @@ func TestRates(t *testing.T) {
 	if prefill, decode := Rates(parsed, 1); prefill != 912.4 || decode != 9.5 {
 		t.Errorf("one busy slot: prefill %v decode %v, want 912.4 and 9.5 (19.0 over 2 streams)", prefill, decode)
 	}
-	// A null bucket falls back to the deepest measured one: the decode term
-	// must not vanish while any measurement exists.
-	if _, decode := Rates(parsed, 2); decode != 9.5 {
-		t.Errorf("a null bucket: decode %v, want the deepest measured bucket's 9.5", decode)
+	// A null bucket falls back to the deepest measured one, whose aggregate
+	// is split over the streams the request would really share it with:
+	// the decode term must not vanish while any measurement exists, and it
+	// must not read faster than the measured aggregate allows.
+	if _, decode := Rates(parsed, 2); decode != 19.0/3 {
+		t.Errorf("a null bucket: decode %v, want 19.0 over 3 streams", decode)
 	}
-	// Busy past the measured buckets: the deepest measurement is the best
-	// grounded estimate, so the decode term must not vanish.
-	if _, decode := Rates(parsed, 9); decode != 9.5 {
-		t.Errorf("beyond the measured buckets: decode %v, want the deepest measured bucket's 9.5", decode)
+	// Busy past the measured buckets: the deepest aggregate, split over every
+	// stream that would be decoding.
+	if _, decode := Rates(parsed, 9); decode != 19.0/10 {
+		t.Errorf("beyond the measured buckets: decode %v, want 19.0 over 10 streams", decode)
 	}
 	rateBody := func(fields string) string {
 		return `{"schema_version":3,"draining":false,"rates":` + fields + `}`

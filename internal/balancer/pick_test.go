@@ -3,6 +3,7 @@
 package balancer
 
 import (
+	"fmt"
 	"math"
 	"testing"
 )
@@ -176,9 +177,13 @@ func TestPredictedSeconds(t *testing.T) {
 		want float64
 		ok   bool
 	}{
-		{"both rates known, own cache credited", Request{PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 50}, 3, true},
-		{"cache larger than prompt clamped", Request{PromptTokens: 100, NeedTokens: 300}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 150}, 2, true},
-		{"output clamped to zero", Request{PromptTokens: 300, NeedTokens: 100}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 6, true},
+		{"both rates known, own cache credited", Request{PromptTokens: 100, NeedTokens: 300, ExpectedOutputTokens: 200}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 50}, 3, true},
+		{"cache larger than prompt clamped", Request{PromptTokens: 100, NeedTokens: 300, ExpectedOutputTokens: 200}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100, CachedPrefix: 150}, 2, true},
+		{"output clamped to zero", Request{PromptTokens: 300, NeedTokens: 100, ExpectedOutputTokens: 200}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 6, true},
+		// The expected answer length decides, not the cap: 100 expected
+		// tokens under a 32,000-token cap decode in 1 s, not 320 s.
+		{"expected length below the cap", Request{PromptTokens: 100, NeedTokens: 32_100, ExpectedOutputTokens: 100}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 3, true},
+		{"cap below the expected length", Request{PromptTokens: 100, NeedTokens: 150, ExpectedOutputTokens: 512}, BackendSignals{PrefillTokS: 50, DecodeTokS: 100}, 2.5, true},
 		{"prefill unknown", Request{UncachedTokens: 100}, BackendSignals{DecodeTokS: 100}, 0, false},
 		{"decode unknown", Request{UncachedTokens: 100}, BackendSignals{PrefillTokS: 100}, 0, false},
 		{"nothing known", Request{}, BackendSignals{}, 0, false},
@@ -202,7 +207,7 @@ func TestLatencyScores(t *testing.T) {
 	w := ScorerWeights{Latency: 1}
 	// 40,000 uncached prompt tokens and a 100-token answer on the reviewer's
 	// repro backend: 40,000/3,000 + 100/100 = 14.33 seconds.
-	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100, UncachedTokens: 40_000}
 	measured := BackendSignals{PrefillTokS: 3000, DecodeTokS: 100}
 
 	t.Run("unmeasured candidate scores 0 beside a measured one", func(t *testing.T) {
@@ -253,7 +258,7 @@ func TestLatencyScores(t *testing.T) {
 // shared affinity estimate would have lent it.
 func TestLatencyPerBackendUncached(t *testing.T) {
 	views := pickViews()
-	r := Request{PromptTokens: 51_000, NeedTokens: 51_100, Affinity: "big", CachedTokens: 50_000, UncachedTokens: 1000}
+	r := Request{PromptTokens: 51_000, NeedTokens: 51_100, ExpectedOutputTokens: 100, Affinity: "big", CachedTokens: 50_000, UncachedTokens: 1000}
 	sig := map[string]BackendSignals{
 		"big":   {CachedPrefix: 50_000, PrefillTokS: 5_000, DecodeTokS: 100},
 		"small": {PrefillTokS: 300, DecodeTokS: 100},
@@ -270,12 +275,12 @@ func TestLatencyPerBackendUncached(t *testing.T) {
 }
 
 // exampleWeights are the scorer weights of examples/config.yaml.
-var exampleWeights = ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}
+var exampleWeights = ScorerWeights{Queue: 2, Latency: 1}
 
 // A measured backend beats an unmeasured one in either configured order:
 // fast or slow, its latency term counts and the unmeasured one's is 0.
 func TestPickMeasuredBeatsUnmeasuredInEitherOrder(t *testing.T) {
-	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100, UncachedTokens: 40_000}
 	rates := map[string]BackendSignals{
 		"fast measured": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 2, BusySlots: 1},
 		"slow measured": {PrefillTokS: 50, DecodeTokS: 5, FreeSlots: 2, BusySlots: 1},
@@ -331,14 +336,13 @@ func TestPickExactTieGoesToMeasured(t *testing.T) {
 }
 
 // An unmeasured backend with one more free slot than a measured one. With
-// the example weights the measured backend wins: the latency term it earns
-// (worth its full weight, since it is the only measured candidate) is far
-// more than the queue term one extra free slot adds, so a backend that has
-// never been measured does not take traffic from a measured one for a small
-// queue difference. It gets its first requests when the measured backend is
-// full or busy enough that the queue term outweighs the latency term.
+// the example weights (queue 2, latency 1) the measured backend wins: the
+// latency term it earns (its full weight, as the only measured candidate)
+// is worth more than the queue term one extra free slot adds, (2·1/3 + 1)/3
+// against (2·2/4)/3. A backend that has never been measured does not take
+// traffic from a measured one for a small queue difference.
 func TestPickUnmeasuredWithOneMoreFreeSlot(t *testing.T) {
-	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100, UncachedTokens: 40_000}
 	sig := map[string]BackendSignals{
 		"measured":   {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
 		"unmeasured": {FreeSlots: 2, BusySlots: 1},
@@ -366,10 +370,10 @@ func TestRelativeLatencyPlacement(t *testing.T) {
 		{Name: "fast", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
 		{Name: "slow", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
 	}
-	w := ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}
+	w := exampleWeights
 
 	t.Run("one extra free slot does not buy a tenfold slowdown", func(t *testing.T) {
-		r := Request{PromptTokens: 40_000, NeedTokens: 40_100}
+		r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100}
 		sig := map[string]BackendSignals{
 			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
 			"slow": {PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 2, BusySlots: 1},
@@ -380,7 +384,7 @@ func TestRelativeLatencyPlacement(t *testing.T) {
 		}
 	})
 	t.Run("mostly uncached prompt leaves the slow affinity backend", func(t *testing.T) {
-		r := Request{PromptTokens: 40_000, NeedTokens: 40_100, Affinity: "slow"}
+		r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100, Affinity: "slow"}
 		sig := map[string]BackendSignals{
 			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
 			"slow": {PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 2, BusySlots: 1},
@@ -390,15 +394,94 @@ func TestRelativeLatencyPlacement(t *testing.T) {
 			t.Errorf("got (%s, %v), want (fast, false): the rival beats the affinity backend by more than the margin", views[i].Name, affWon)
 		}
 	})
-	t.Run("a real cached prefix keeps the slow backend", func(t *testing.T) {
-		r := Request{PromptTokens: 2_000, NeedTokens: 2_100, Affinity: "slow"}
+	t.Run("a real cached prefix keeps the slow-prefill backend", func(t *testing.T) {
+		// Same decode rate: slow predicts 0 + 100/100 = 1 s with the whole
+		// prompt cached, fast 2,000/3,000 + 1 = 1.67 s.
+		r := Request{PromptTokens: 2_000, NeedTokens: 2_100, ExpectedOutputTokens: 100, Affinity: "slow"}
 		sig := map[string]BackendSignals{
 			"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
-			"slow": {CachedPrefix: 2_000, PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 1, BusySlots: 1},
+			"slow": {CachedPrefix: 2_000, PrefillTokS: 300, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
 		}
 		i, affWon := Pick(views, r, []int{0, 1}, sig, w, 0.05)
 		if views[i].Name != "slow" || !affWon {
 			t.Errorf("got (%s, %v), want (slow, true): the whole prompt cached beats a somewhat faster rival", views[i].Name, affWon)
 		}
 	})
+}
+
+// A long document pasted into an existing short conversation whose affinity
+// backend is ten times slower at prefill: that backend is credited with only
+// the conversation's earlier prompt, a few percent of the new one (the
+// fractions below are the ones at which the old double-counted cache term
+// kept the conversation on the slow backend). The cache counts once, as
+// prefill time saved, so the fast backend wins at every size, for a short
+// expected answer and for one as long as the default output cap.
+func TestPickLongPromptLeavesSlowCachedBackend(t *testing.T) {
+	views := []View{
+		{Name: "fast", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+		{Name: "slow", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+	}
+	sweep := []struct {
+		prompt     int
+		cachedPerK int // cached tokens per thousand prompt tokens on the slow backend
+	}{
+		{500, 10}, {2_000, 21}, {8_000, 27}, {20_000, 29}, {40_000, 30}, {100_000, 30},
+	}
+	for _, s := range sweep {
+		for _, output := range []int{100, 8_192} {
+			t.Run(fmt.Sprintf("prompt %d, output %d", s.prompt, output), func(t *testing.T) {
+				r := Request{PromptTokens: s.prompt, NeedTokens: s.prompt + 8_192, ExpectedOutputTokens: output, Affinity: "slow"}
+				sig := map[string]BackendSignals{
+					"fast": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
+					"slow": {CachedPrefix: s.prompt * s.cachedPerK / 1000, PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 1, BusySlots: 1},
+				}
+				i, affWon := Pick(views, r, []int{0, 1}, sig, exampleWeights, 0.05)
+				if views[i].Name != "fast" || affWon {
+					t.Errorf("got (%s, %v), want (fast, false)", views[i].Name, affWon)
+				}
+			})
+		}
+	}
+}
+
+// A coding agent asks for max_tokens 32,000 on a 40,000-token prompt. The
+// fast-prefill backend decodes a little slower than the slow-prefill one.
+// Predicting decode time from the cap would send the request to the slow
+// backend (40,000/3,000 + 32,000/40 = 813 s against 40,000/300 + 32,000/50
+// = 773 s); predicting it from the expected answer length keeps it on the
+// fast one (13.3 + 512/40 = 26 s against 133 + 512/50 = 144 s).
+func TestPickLargeMaxTokensUsesExpectedLength(t *testing.T) {
+	views := []View{
+		{Name: "fastprefill", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+		{Name: "slowprefill", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+	}
+	sig := map[string]BackendSignals{
+		"fastprefill": {PrefillTokS: 3000, DecodeTokS: 40, FreeSlots: 1, BusySlots: 1},
+		"slowprefill": {PrefillTokS: 300, DecodeTokS: 50, FreeSlots: 1, BusySlots: 1},
+	}
+	r := Request{PromptTokens: 40_000, NeedTokens: 72_000, ExpectedOutputTokens: 512}
+	i, _ := Pick(views, r, []int{0, 1}, sig, exampleWeights, 0.05)
+	if views[i].Name != "fastprefill" {
+		t.Errorf("winner %s, want fastprefill: the answer is expected to be 512 tokens, not the 32,000-token cap", views[i].Name)
+	}
+}
+
+// The way in for an unmeasured backend: mostly idle against a mostly busy
+// measured one, its queue term outweighs the measured backend's latency term
+// under the example weights, (2·7/8 + 0)/3 against (2·1/8 + 1)/3, so it gets
+// the request and with it its first measurements.
+func TestPickIdleUnmeasuredBeatsBusyMeasured(t *testing.T) {
+	r := Request{PromptTokens: 2_000, NeedTokens: 10_000, ExpectedOutputTokens: 512}
+	sig := map[string]BackendSignals{
+		"measured":   {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 6},
+		"unmeasured": {FreeSlots: 7, BusySlots: 0},
+	}
+	views := []View{
+		{Name: "measured", Healthy: true, Free: slots(1, m1), MaxCtx: m1},
+		{Name: "unmeasured", Healthy: true, Free: slots(7, m1), MaxCtx: m1},
+	}
+	i, _ := Pick(views, r, []int{0, 1}, sig, exampleWeights, 0.05)
+	if views[i].Name != "unmeasured" {
+		t.Errorf("winner %s, want unmeasured", views[i].Name)
+	}
 }

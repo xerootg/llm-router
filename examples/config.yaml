@@ -71,15 +71,30 @@ long_prompt:
 #     plausibly holds (from prompt-cache affinity, or from the engine itself
 #     on a backend with signals: fwe)
 #   queue       — free slots against busy ones
-#   latency     — predicted time to a finished answer, from the prefill and
-#     decode rates the router has observed at that backend (engine-measured
-#     on a backend with signals: fwe, otherwise the router's own timings)
+#   latency     — predicted seconds to a finished answer of the expected
+#     length, from the prefill and decode rates the router has observed at
+#     that backend (engine-measured on a backend with signals: fwe, otherwise
+#     the router's own timings). Each backend prefills only what its own
+#     cache does not hold, so latency already counts the cache: prefix_cache
+#     and latency cannot both be weighted (the router refuses to start).
+#
+# The weights below use latency for the cache and queue for load. queue
+# weighs more than latency so that a backend with no measured rates yet can
+# still win its first requests when the measured ones are busy (its latency
+# score is 0 until it is measured); one extra free slot is not enough for
+# that, a mostly idle backend against a mostly busy one is.
+#
+# expected_output_tokens seeds the answer length latency predicts with
+# (default 512): the router then follows the length of the answers it
+# streams back, counted in streamed events (data events less framing; one
+# per token on llama-server). Non-streamed answers teach it nothing. A
+# request's own max_tokens (or estimate.default_max_tokens) caps it.
 # placement:
 #   scorers:
-#     prefix_cache: 10
-#     queue: 1
+#     queue: 2
 #     latency: 1
 #   affinity_margin: 0.05
+#   expected_output_tokens: 512
 #   # signals_salt_env: FWE_SIGNALS_SALT  # example: env var with the fleet-wide
 #   #   salt shared with the engines' signal publishing; requests are chained
 #   #   with a salted hash so signals only match within one fleet. If set it

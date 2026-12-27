@@ -47,15 +47,18 @@ func Credit(signals *Signals, chain []string) (int, int64) {
 }
 
 // Rates reads the measured throughputs a parsed signals body publishes (§Rate
-// semantics): the prefill rate as it stands, and the per-stream decode rate
-// for a backend the router sees as busy decoding. Bucket i of decode_tok_s
-// holds the aggregate rate at i+1 concurrent streams, so the per-stream rate
-// is the bucket's value divided by its stream count. A load at or past the
-// deepest measured bucket reads that bucket: the engine has not measured
-// deeper yet, and its deepest measurement is the best grounded estimate — an
-// unknown rate here would make the backend look infinitely fast to the
-// placement scorers. A body the router cannot act on — a schema version other
-// than 3, a draining server or one that does not say — publishes no rates.
+// semantics): the prefill rate as it stands, and the per-stream decode rate a
+// new request should expect beside busy streams already decoding. Bucket i of
+// decode_tok_s holds the aggregate rate at i+1 concurrent streams, so the
+// request reads bucket busy and splits its aggregate over busy+1 streams.
+// When that bucket is not measured (null, or past the deepest measurement),
+// the deepest measured bucket below it is read instead, still split over
+// busy+1 streams: the aggregate is assumed not to grow past what the engine
+// has measured, which can only make the estimate slower than the truth,
+// never faster. An unknown rate here would make the backend look infinitely
+// fast to the placement scorers. A body the router cannot act on — a schema
+// version other than 3, a draining server or one that does not say —
+// publishes no rates.
 func Rates(signals *Signals, busy int) (prefill, decode float64) {
 	if signals == nil || !signals.Usable() {
 		return 0, 0
@@ -75,7 +78,7 @@ func Rates(signals *Signals, busy int) (prefill, decode float64) {
 			bucket--
 		}
 		if bucket >= 0 {
-			decode = *signals.DecodeTokS[bucket] / float64(bucket+1)
+			decode = *signals.DecodeTokS[bucket] / float64(max(busy, 0)+1)
 		}
 	}
 	return prefill, decode
