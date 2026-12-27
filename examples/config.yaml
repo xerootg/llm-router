@@ -59,9 +59,9 @@ long_prompt:
 # can hold it now and picking the best score (reason scored), instead of the
 # plain preference-order pick. Each scorer contributes a 0..1 score weighted
 # by its weight; a scorer with no signal for a backend contributes 0 while its
-# weight still divides — except the latency scorer, where an unknown rate
-# scores as the worst measured candidate of the decision, and with no measured
-# candidate at all the scorer contributes 0 for every candidate. With scorers
+# weight still divides. For the latency scorer that means a backend whose
+# rates are not both measured scores 0 there, and on an exact tie of the total
+# score a measured backend beats an unmeasured one in any order. With scorers
 # on, the long_prompt rule above is replaced by the latency scorer. The
 # conversation's affinity backend is kept unless a rival scores better by more
 # than affinity_margin (default 0.05; an affinity win still reports reason

@@ -144,8 +144,7 @@ Without a `placement` section the router keeps its plain preference-order pick. 
 hold the request now gets a 0..1 score per configured scorer, weighted by its configured weight and
 averaged over the total weight. A scorer that has no signal for a backend contributes 0, but its
 weight still divides, so scores stay comparable between backends the router knows different amounts
-about. (The latency scorer is the one exception: an unknown rate scores as the worst measured
-candidate, never better — see below.) Known scorers:
+about. Known scorers:
 
 - `prefix_cache` — how much of this request's prompt the backend's prompt cache plausibly holds
   already. llama-server publishes no cache state, so this comes from prompt-cache affinity: the
@@ -159,10 +158,12 @@ candidate, never better — see below.) Known scorers:
   router does not mix in its own samples there. The score is relative to the candidates of the
   decision: the fastest candidate scores 1 and one predicted to take ten times longer scores 0.1,
   so a difference in seconds keeps its weight at every scale. Each backend is predicted to prefill
-  only the prompt its own cache does not hold. A backend with unknown rates — never measured, or a
-  signals body that failed to arrive — scores as the slowest measured candidate of the decision,
-  never better; when no candidate is measured, the scorer contributes nothing and the other scorers
-  decide.
+  only the prompt its own cache does not hold. A backend without both rates measured — never
+  measured, or a signals body that failed to arrive — scores 0 on latency, and on an exact tie of
+  the total score a measured backend beats an unmeasured one whatever the configured order. An
+  unmeasured backend can win only through the other scorers: the `queue` term is below 1, so it can
+  outweigh a measured rival's latency score only when `queue` weighs more than `latency`. When no
+  candidate is measured, the scorer contributes nothing and the other scorers decide.
 
 `placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
 leaves the backend whose cache holds its conversation prefix.

@@ -193,10 +193,10 @@ func TestPredictedSeconds(t *testing.T) {
 	}
 }
 
-// The latency scores are relative to the candidate set: the fastest known
-// candidate scores 1, slower ones proportionally, an unknown candidate scores
-// exactly as the worst known one — never better — and when no candidate's
-// rates are known the scorer contributes nothing anywhere.
+// The latency scores are relative to the candidate set: the fastest measured
+// candidate scores 1, slower ones proportionally, an unmeasured candidate
+// scores 0 whenever any candidate is measured, and when none is measured
+// every candidate scores 0.
 func TestLatencyScores(t *testing.T) {
 	views := pickViews()
 	w := ScorerWeights{Latency: 1}
@@ -205,13 +205,18 @@ func TestLatencyScores(t *testing.T) {
 	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
 	measured := BackendSignals{PrefillTokS: 3000, DecodeTokS: 100}
 
-	t.Run("unknown candidate scores as the worst known", func(t *testing.T) {
+	t.Run("unmeasured candidate scores 0 beside a measured one", func(t *testing.T) {
 		sig := map[string]BackendSignals{"big": {}, "small": measured}
-		got := latencyScores(r, views, []int{0, 1}, sig, w)
-		// The measured backend is the only known candidate, so it is both the
-		// fastest and the worst: the unknown one ties it at 1.
-		if got[0] != 1 || got[1] != 1 {
-			t.Fatalf("got %v, want 1 for both candidates", got)
+		got, known := latencyScores(r, views, []int{0, 1}, sig, w)
+		if got[0] != 0 || got[1] != 1 || known[0] || !known[1] {
+			t.Fatalf("got %v measured %v, want [0 1] measured [false true]", got, known)
+		}
+	})
+	t.Run("a slow measured candidate still beats an unmeasured one", func(t *testing.T) {
+		sig := map[string]BackendSignals{"big": {PrefillTokS: 50, DecodeTokS: 5}, "small": {DecodeTokS: 100}}
+		got, _ := latencyScores(r, views, []int{0, 1}, sig, w)
+		if got[0] != 1 || got[1] != 0 {
+			t.Fatalf("got %v, want [1 0]: the only measured candidate is the fastest measured one", got)
 		}
 	})
 	t.Run("ten times slower scores a tenth", func(t *testing.T) {
@@ -219,7 +224,7 @@ func TestLatencyScores(t *testing.T) {
 			"big":   {PrefillTokS: 3000, DecodeTokS: 100},
 			"small": {PrefillTokS: 300, DecodeTokS: 10},
 		}
-		got := latencyScores(r, views, []int{0, 1}, sig, w)
+		got, _ := latencyScores(r, views, []int{0, 1}, sig, w)
 		// big: 40,000/3,000 + 100/100 = 14.33 s; small: 40,000/300 + 10 = 143.3 s.
 		if got[0] != 1 {
 			t.Errorf("fastest candidate score %v, want 1", got[0])
@@ -230,13 +235,13 @@ func TestLatencyScores(t *testing.T) {
 	})
 	t.Run("no known candidate: nothing contributes", func(t *testing.T) {
 		sig := map[string]BackendSignals{"big": {}, "small": {PrefillTokS: 100}}
-		if got := latencyScores(r, views, []int{0, 1}, sig, w); got[0] != 0 || got[1] != 0 {
+		if got, _ := latencyScores(r, views, []int{0, 1}, sig, w); got[0] != 0 || got[1] != 0 {
 			t.Fatalf("got %v, want 0 for both", got)
 		}
 	})
 	t.Run("latency weight off: nothing computed", func(t *testing.T) {
 		sig := map[string]BackendSignals{"big": {}, "small": measured}
-		if got := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 0}); got[0] != 0 || got[1] != 0 {
+		if got, _ := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 0}); got[0] != 0 || got[1] != 0 {
 			t.Fatalf("got %v, want 0 for both", got)
 		}
 	})
@@ -253,7 +258,7 @@ func TestLatencyPerBackendUncached(t *testing.T) {
 		"big":   {CachedPrefix: 50_000, PrefillTokS: 5_000, DecodeTokS: 100},
 		"small": {PrefillTokS: 300, DecodeTokS: 100},
 	}
-	got := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 1})
+	got, _ := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 1})
 	// big: 1,000/5,000 + 100/100 = 1.2 s (the fastest, so 1); small: the
 	// whole 51,000/300 + 100/100 = 171 s, scored relative to big's 1.2 s.
 	if got[0] != 1 {
@@ -264,20 +269,91 @@ func TestLatencyPerBackendUncached(t *testing.T) {
 	}
 }
 
-// The reviewer's repro: with an unknown-rate backend scoring the full
-// instant-latency term it beat the measured 3,000 tok/s backend on identical
-// everything else. Now an unknown candidate can only tie the measured one,
-// and the tie keeps the earlier candidate.
-func TestPickUnknownNeverBeatsMeasured(t *testing.T) {
-	views := []View{
-		{Name: "measured", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
-		{Name: "unmeasured", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
-	}
+// exampleWeights are the scorer weights of examples/config.yaml.
+var exampleWeights = ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}
+
+// A measured backend beats an unmeasured one in either configured order:
+// fast or slow, its latency term counts and the unmeasured one's is 0.
+func TestPickMeasuredBeatsUnmeasuredInEitherOrder(t *testing.T) {
 	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
-	sig := map[string]BackendSignals{"measured": {PrefillTokS: 3000, DecodeTokS: 100}}
-	i, _ := Pick(views, r, []int{0, 1}, sig, ScorerWeights{PrefixCache: 10, Queue: 1, Latency: 1}, 0.05)
-	if views[i].Name != "measured" {
-		t.Errorf("winner %s, want measured: an unknown rate must never score better than a known one", views[i].Name)
+	rates := map[string]BackendSignals{
+		"fast measured": {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 2, BusySlots: 1},
+		"slow measured": {PrefillTokS: 50, DecodeTokS: 5, FreeSlots: 2, BusySlots: 1},
+	}
+	for rate, measured := range rates {
+		for _, order := range [][]string{{"measured", "unmeasured"}, {"unmeasured", "measured"}} {
+			t.Run(rate+", "+order[0]+" first", func(t *testing.T) {
+				views := []View{
+					{Name: order[0], Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+					{Name: order[1], Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+				}
+				sig := map[string]BackendSignals{"measured": measured, "unmeasured": {FreeSlots: 2, BusySlots: 1}}
+				i, _ := Pick(views, r, []int{0, 1}, sig, exampleWeights, 0.05)
+				if views[i].Name != "measured" {
+					t.Errorf("winner %s, want measured", views[i].Name)
+				}
+			})
+		}
+	}
+}
+
+// On an exact total-score tie a measured candidate wins whatever the
+// configured order. The tie is built from the queue term: at weights queue 2,
+// latency 1 the measured candidate scores (2·1/4 + 1·1)/3 = 0.5 (one free
+// slot, two busy, latency 1 as the only measured candidate) and the
+// unmeasured one (2·3/4 + 1·0)/3 = 0.5 (three free slots, none busy,
+// latency 0).
+func TestPickExactTieGoesToMeasured(t *testing.T) {
+	w := ScorerWeights{Queue: 2, Latency: 1}
+	r := Request{PromptTokens: 1000, NeedTokens: 1100}
+	sig := map[string]BackendSignals{
+		"measured":   {PrefillTokS: 1000, DecodeTokS: 50, FreeSlots: 1, BusySlots: 2},
+		"unmeasured": {FreeSlots: 3, BusySlots: 0},
+	}
+	for _, order := range [][]string{{"measured", "unmeasured"}, {"unmeasured", "measured"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			views := []View{
+				{Name: order[0], Healthy: true, Free: slots(4, m1), MaxCtx: m1},
+				{Name: order[1], Healthy: true, Free: slots(4, m1), MaxCtx: m1},
+			}
+			latency, _ := latencyScores(r, views, []int{0, 1}, sig, w)
+			a := score(views[0], r, sig[order[0]], w, latency[0])
+			b := score(views[1], r, sig[order[1]], w, latency[1])
+			if a != b || a != 0.5 {
+				t.Fatalf("scores %v and %v, want an exact tie at 0.5", a, b)
+			}
+			i, _ := Pick(views, r, []int{0, 1}, sig, w, 0.05)
+			if views[i].Name != "measured" {
+				t.Errorf("winner %s, want measured on an exact tie", views[i].Name)
+			}
+		})
+	}
+}
+
+// An unmeasured backend with one more free slot than a measured one. With
+// the example weights the measured backend wins: the latency term it earns
+// (worth its full weight, since it is the only measured candidate) is far
+// more than the queue term one extra free slot adds, so a backend that has
+// never been measured does not take traffic from a measured one for a small
+// queue difference. It gets its first requests when the measured backend is
+// full or busy enough that the queue term outweighs the latency term.
+func TestPickUnmeasuredWithOneMoreFreeSlot(t *testing.T) {
+	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, UncachedTokens: 40_000}
+	sig := map[string]BackendSignals{
+		"measured":   {PrefillTokS: 3000, DecodeTokS: 100, FreeSlots: 1, BusySlots: 1},
+		"unmeasured": {FreeSlots: 2, BusySlots: 1},
+	}
+	for _, order := range [][]string{{"measured", "unmeasured"}, {"unmeasured", "measured"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			views := []View{
+				{Name: order[0], Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},
+				{Name: order[1], Healthy: true, Free: slots(3, m1), Reserve: 1, MaxCtx: m1},
+			}
+			i, _ := Pick(views, r, []int{0, 1}, sig, exampleWeights, 0.05)
+			if views[i].Name != "measured" {
+				t.Errorf("winner %s, want measured", views[i].Name)
+			}
+		})
 	}
 }
 

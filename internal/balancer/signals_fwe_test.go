@@ -66,6 +66,10 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 		t.Fatalf("chain = %v", chain)
 	}
 	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), b.now())
+	// The plain backend measures the same rates the fwe body reports, so the
+	// two differ only in the cache credit (an unmeasured backend would lose
+	// on latency alone).
+	b.signals.Record("plain", Sample{PrefillTokS: 900, DecodeTokS: 30})
 
 	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
 	if l.Backend != "fweone" {

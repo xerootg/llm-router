@@ -153,9 +153,11 @@ type Placement struct {
 	//   latency — the predicted time to a finished answer, from the prefill
 	//     and decode rates the router has observed at that backend. The score
 	//     is relative to the decision's candidates: the fastest candidate
-	//     scores 1 and one predicted to take ten times longer scores 0.1. An
-	//     unknown rate scores as the worst measured candidate of the decision;
-	//     with no measured candidate the scorer contributes 0 for everyone.
+	//     scores 1 and one predicted to take ten times longer scores 0.1. A
+	//     candidate without both rates measured scores 0 (with no measured
+	//     candidate, every candidate scores 0), and on an exact tie of the
+	//     total score a measured candidate beats an unmeasured one whatever
+	//     the configured order.
 	Scorers map[string]float64 `yaml:"scorers"`
 	// AffinityMargin is how much better a non-affinity candidate's score must
 	// be (as a fraction of the full score range) before a request leaves the

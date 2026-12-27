@@ -16,10 +16,12 @@ func (w ScorerWeights) Total() float64 {
 	return w.PrefixCache + w.Queue + w.Latency
 }
 
-// scoredCandidate is one candidate with its score.
+// scoredCandidate is one candidate with its score. measured reports that
+// the latency scorer is on and both of the candidate's rates are known.
 type scoredCandidate struct {
-	idx   int
-	score float64
+	idx      int
+	score    float64
+	measured bool
 }
 
 // Pick runs the placement decision over the filtered candidate set: score each
@@ -35,14 +37,24 @@ func Pick(views []View, r Request, candidates []int, sig map[string]BackendSigna
 	if len(candidates) == 0 {
 		return -1, false
 	}
-	latency := latencyScores(r, views, candidates, sig, w)
+	latency, measured := latencyScores(r, views, candidates, sig, w)
 	scored := make([]scoredCandidate, len(candidates))
 	for i, idx := range candidates {
-		scored[i] = scoredCandidate{idx: idx, score: score(views[idx], r, sig[views[idx].Name], w, latency[i])}
+		scored[i] = scoredCandidate{
+			idx:      idx,
+			score:    score(views[idx], r, sig[views[idx].Name], w, latency[i]),
+			measured: measured[i],
+		}
 	}
+	// On an exact tie a measured candidate goes first whatever the
+	// preference order: its score rests on rates, the unmeasured one's on
+	// their absence. Only then does the preference order decide.
 	sort.SliceStable(scored, func(i, j int) bool {
 		if scored[i].score != scored[j].score {
 			return scored[i].score > scored[j].score
+		}
+		if scored[i].measured != scored[j].measured {
+			return scored[i].measured
 		}
 		return scored[i].idx < scored[j].idx
 	})
@@ -69,9 +81,8 @@ func Pick(views []View, r Request, candidates []int, sig map[string]BackendSigna
 // usable signal contributes 0, but its weight still divides: scores stay
 // comparable across backends even when they know different amounts. latency
 // is the candidate's latency score as computed across the whole candidate set
-// (latencyScores) — an unknown rate there scores as the worst measured
-// candidate, not 0 — and is passed in because no candidate's latency can be
-// scored on its own.
+// (latencyScores), passed in because no candidate's latency can be scored on
+// its own.
 func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64) float64 {
 	total := w.Total()
 	if total <= 0 {
@@ -90,55 +101,47 @@ func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64
 // latencyScores scores the predicted latency of every candidate relative to
 // the other candidates of the decision, from the rates they report. The
 // fastest candidate scores 1 and a candidate predicted to take ten times
-// longer scores 0.1: a difference in seconds keeps its meaning at every
+// longer scores 0.1: the ratio of two predictions keeps its weight at every
 // scale, where an absolute mapping would saturate and let one free slot
 // outweigh a tenfold slowdown. A backend whose prefill or decode rate is
-// unknown can only be placed by guessing, and a guess would beat every
-// measured rate: an unknown candidate therefore gets the score of the worst
-// fully known candidate — never a better one — and when no candidate's rates
-// are known the latency scorer contributes nothing anywhere. A partly known
-// backend is as unusable for prediction as a fully unknown one, because the
-// missing rate is the one that dominates (a prefill-less estimate ignores
-// the prompt, a decode-less one the answer). The result is one score per
-// candidates index.
-func latencyScores(r Request, views []View, candidates []int, sig map[string]BackendSignals, w ScorerWeights) []float64 {
-	scores := make([]float64, len(candidates))
+// unknown can only be placed by guessing, and a guess must never beat a
+// measurement: an unmeasured candidate scores 0 on latency, and when no
+// candidate is measured every candidate scores 0, so the other scorers
+// decide. A partly known backend is as unusable for prediction as a fully
+// unknown one, because the missing rate is the one that dominates (a
+// prefill-less estimate ignores the prompt, a decode-less one the answer).
+// An unmeasured backend still gets traffic, and so its first measurements,
+// through the queue scorer when it is idle enough to outweigh the latency
+// term. The result is one score per candidates index, and whether that
+// candidate is measured (always false with the latency scorer off).
+func latencyScores(r Request, views []View, candidates []int, sig map[string]BackendSignals, w ScorerWeights) (scores []float64, measured []bool) {
+	scores = make([]float64, len(candidates))
+	measured = make([]bool, len(candidates))
 	if w.Latency <= 0 {
-		return scores
+		return scores, measured
 	}
 	seconds := make([]float64, len(candidates))
-	known := make([]bool, len(candidates))
-	fastest, worst := 0.0, 0.0
+	fastest := 0.0
 	anyKnown := false
 	for i, idx := range candidates {
-		seconds[i], known[i] = predictedSeconds(r, sig[views[idx].Name])
-		if known[i] {
-			if !anyKnown || seconds[i] < fastest {
-				fastest = seconds[i]
-			}
-			worst = max(worst, seconds[i])
+		seconds[i], measured[i] = predictedSeconds(r, sig[views[idx].Name])
+		if measured[i] && (!anyKnown || seconds[i] < fastest) {
+			fastest = seconds[i]
 			anyKnown = true
 		}
 	}
-	if !anyKnown {
-		return scores
-	}
-	if fastest <= 0 {
-		// Every known candidate predicts an instant answer; an unknown one
-		// maps to the worst known (also instant) and ties them.
-		for i := range candidates {
-			scores[i] = 1
-		}
-		return scores
-	}
 	for i := range candidates {
-		s := seconds[i]
-		if !known[i] {
-			s = worst
+		switch {
+		case !measured[i]:
+			// scores[i] stays 0.
+		case fastest <= 0:
+			// Every measured candidate predicts an instant answer.
+			scores[i] = 1
+		default:
+			scores[i] = fastest / seconds[i]
 		}
-		scores[i] = fastest / s
 	}
-	return scores
+	return scores, measured
 }
 
 // predictedSeconds estimates the seconds until a finished answer on a backend
