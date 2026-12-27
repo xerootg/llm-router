@@ -47,6 +47,11 @@ type fakeLlama struct {
 	// streamGap apart, instead of the two gated ones.
 	streamEvents atomic.Int32
 	streamGap    time.Duration
+	// streamTail, when set, is written as is after the streamEvents events.
+	streamTail atomic.Value
+	// plainBody, when set, answers a non-streamed request instead of the
+	// default body.
+	plainBody atomic.Value
 	// signalsBody, when set, is answered on the fwe scheduler-signals
 	// endpoint; signalsFail answers that endpoint with a 500 instead.
 	signalsBody atomic.Value
@@ -107,6 +112,10 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 		}
 		if !req.Stream {
 			w.Header().Set("Content-Type", "application/json")
+			if body, ok := f.plainBody.Load().(string); ok {
+				_, _ = io.WriteString(w, body)
+				return
+			}
 			_, _ = fmt.Fprintf(w, `{"backend":%q}`, f.name)
 			return
 		}
@@ -118,6 +127,9 @@ func newFake(t *testing.T, name string, ctxs ...int) *fakeLlama {
 				}
 				_, _ = fmt.Fprintf(w, "data: {\"n\":%d}\n\n", i)
 				w.(http.Flusher).Flush()
+			}
+			if tail, ok := f.streamTail.Load().(string); ok {
+				_, _ = io.WriteString(w, tail)
 			}
 			return
 		}
@@ -732,10 +744,86 @@ func TestDecodeSpeedRecorded(t *testing.T) {
 	if !strings.Contains(r.logs.b.String(), `"decode_events":48`) {
 		t.Fatalf("request log has no decode_events 48: %s", r.logs.b.String())
 	}
-	// The same 46 answer events feed the expected answer length: a tenth
-	// of the way from the default 512, to 465.4.
-	if got := r.bal.Status().ExpectedOutputTokens; got != 465 {
-		t.Fatalf("expected answer length %d after one 46-event answer, want 465", got)
+	// The stream reports no token count (no usage, no timings), so it
+	// teaches the expected answer length nothing: events are not counted.
+	eventually(t, func() bool { return r.bal.Status().Backends[0].RouterInflight == 0 })
+	if got := r.bal.Status().ExpectedOutputTokens; got != 512 {
+		t.Fatalf("expected answer length %d after an answer without a count, want 512", got)
+	}
+}
+
+// A streamed answer teaches the expected answer length the token count its
+// backend reports, not its events: a tool call held back and sent as a few
+// events still counts every token. The client gets the stream byte for byte.
+func TestAnswerLengthLearnedInTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail string
+		want int
+	}{
+		{
+			// fwe with stream_options.include_usage: a usage chunk after the
+			// final one. 512 + (206-512)/10 = 481.4.
+			name: "usage chunk",
+			tail: "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":206,\"total_tokens\":215},\"timings\":{\"predicted_n\":206}}\n\n" +
+				"data: [DONE]\n\n",
+			want: 481,
+		},
+		{
+			// llama-server by default: timings on the final chunk only.
+			name: "timings on the final chunk",
+			tail: "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"predicted_n\":206,\"predicted_ms\":2000}}\n\n" +
+				"data: [DONE]\n\n",
+			want: 481,
+		},
+		{
+			// Both in one chunk: usage wins.
+			name: "usage over timings",
+			tail: "data: {\"choices\":[],\"usage\":{\"completion_tokens\":2012},\"timings\":{\"predicted_n\":7}}\n\n" +
+				"data: [DONE]\n\n",
+			want: 662,
+		},
+		{
+			name: "malformed final chunk",
+			tail: "data: {\"choices\":[],\"usage\":{\"completion_tokens\":206}\n\ndata: [DONE]\n\n",
+			want: 512,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newFake(t, "a", 100000, 100000)
+			a.streamEvents.Store(3)
+			a.streamTail.Store(tc.tail)
+			r := newRig(t, "", a.srv.URL)
+			resp := chat(context.Background(), t, r.url, userKey, true, "hi")
+			got, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "data: {\"n\":0}\n\ndata: {\"n\":1}\n\ndata: {\"n\":2}\n\n" + tc.tail; string(got) != want {
+				t.Fatalf("client got %q, want %q", got, want)
+			}
+			eventually(t, func() bool { return r.bal.Status().Backends[0].RouterInflight == 0 })
+			if got := r.bal.Status().ExpectedOutputTokens; got != tc.want {
+				t.Fatalf("expected answer length %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A non-streamed answer teaches the expected answer length nothing, even when
+// its body carries usage: the proxy does not read answer bodies.
+func TestAnswerLengthNotLearnedFromPlainAnswer(t *testing.T) {
+	a := newFake(t, "a", 100000, 100000)
+	a.plainBody.Store(`{"choices":[{"index":0,"message":{"role":"assistant","content":"x"}}],"usage":{"completion_tokens":206}}`)
+	r := newRig(t, "", a.srv.URL)
+	resp := chat(context.Background(), t, r.url, userKey, false, "hi")
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	eventually(t, func() bool { return r.bal.Status().Backends[0].RouterInflight == 0 })
+	if got := r.bal.Status().ExpectedOutputTokens; got != 512 {
+		t.Fatalf("expected answer length %d after a non-streamed answer, want 512", got)
 	}
 }
 

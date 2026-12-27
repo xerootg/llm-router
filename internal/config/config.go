@@ -180,11 +180,11 @@ type Placement struct {
 	AffinityMargin float64 `yaml:"affinity_margin"`
 	// ExpectedOutputTokens seeds the router-wide average answer length the
 	// latency scorer predicts with (default 512). The average follows the
-	// answers the router streams back: each successful text/event-stream
-	// answer counts its data events less the framing ones, the same count
-	// the decode-rate measurement uses, so its unit is streamed events
-	// (one per token on llama-server). Non-streamed answers teach it
-	// nothing. A request's expected length is this average capped by its own
+	// answers the router streams back, in tokens: each successful
+	// text/event-stream answer counts the token count its backend reports
+	// in its chunks, usage.completion_tokens or timings.predicted_n. An
+	// answer that reports neither teaches it nothing, and so do non-streamed
+	// answers. A request's expected length is this average capped by its own
 	// output limit (max_tokens, or estimate.default_max_tokens when it sets
 	// none). Only the latency scorer uses it.
 	ExpectedOutputTokens int `yaml:"expected_output_tokens"`

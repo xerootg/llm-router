@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package proxy
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestAnswerTokens(t *testing.T) {
+	long := "data: {\"usage\":{\"completion_tokens\":5},\"pad\":\"" + strings.Repeat("x", maxCountLine) + "\"}\n\n"
+	for _, tc := range []struct {
+		name   string
+		stream string
+		want   int
+		found  bool
+	}{
+		{"no stream", "", 0, false},
+		{"text chunks only", "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n", 0, false},
+		{"usage", "data: {\"choices\":[],\"usage\":{\"completion_tokens\":206}}\n\ndata: [DONE]\n\n", 206, true},
+		{"timings", "data: {\"choices\":[],\"timings\":{\"predicted_n\":31}}\n\n", 31, true},
+		{"usage wins in one chunk", "data: {\"usage\":{\"completion_tokens\":9},\"timings\":{\"predicted_n\":4}}\n\n", 9, true},
+		{"timings when usage has no count", "data: {\"usage\":{\"prompt_tokens\":3},\"timings\":{\"predicted_n\":4}}\n\n", 4, true},
+		{"null usage", "data: {\"usage\":null,\"timings\":{\"predicted_n\":4}}\n\n", 4, true},
+		{"last chunk wins", "data: {\"timings\":{\"predicted_n\":1}}\n\ndata: {\"timings\":{\"predicted_n\":2}}\n\n", 2, true},
+		{"later malformed keeps earlier", "data: {\"timings\":{\"predicted_n\":2}}\n\ndata: {\"usage\":{\"completion_tokens\":\n\n", 2, true},
+		{"malformed", "data: {\"usage\":{\"completion_tokens\":7}\n\n", 0, false},
+		{"wrong type", "data: {\"usage\":{\"completion_tokens\":\"7\"}}\n\n", 0, false},
+		{"negative", "data: {\"usage\":{\"completion_tokens\":-1}}\n\n", 0, false},
+		{"zero is a count", "data: {\"usage\":{\"completion_tokens\":0}}\n\n", 0, true},
+		{"crlf", "data: {\"usage\":{\"completion_tokens\":8}}\r\n\r\n", 8, true},
+		{"no space after colon", "data:{\"usage\":{\"completion_tokens\":8}}\n\n", 8, true},
+		{"not a data line", "event: {\"usage\":{\"completion_tokens\":8}}\n\n", 0, false},
+		{"unterminated last line", "data: {\"usage\":{\"completion_tokens\":8}}", 0, false},
+		{"line over the bound", long, 0, false},
+		{"line over the bound then a count", long + "data: {\"timings\":{\"predicted_n\":6}}\n\n", 6, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every split into two reads gives the same count.
+			for cut := 0; cut <= len(tc.stream); cut++ {
+				if len(tc.stream) > 4096 && cut%997 != 0 && cut != len(tc.stream) {
+					continue
+				}
+				var a answerTokens
+				a.feed([]byte(tc.stream[:cut]))
+				a.feed([]byte(tc.stream[cut:]))
+				got, found := a.count()
+				if got != tc.want || found != tc.found {
+					t.Fatalf("cut %d: got %d %v, want %d %v", cut, got, found, tc.want, tc.found)
+				}
+			}
+		})
+	}
+}
+
+// One byte per read: the line buffer never holds more than the bound.
+func TestAnswerTokensBytewise(t *testing.T) {
+	stream := "data: {\"choices\":[]}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":206}}\n\ndata: [DONE]\n\n"
+	var a answerTokens
+	for i := range len(stream) {
+		a.feed([]byte{stream[i]})
+		if len(a.line) > maxCountLine {
+			t.Fatalf("line buffer %d bytes", len(a.line))
+		}
+	}
+	if got, ok := a.count(); !ok || got != 206 {
+		t.Fatalf("got %d %v, want 206 true", got, ok)
+	}
+}
+
+func FuzzAnswerTokens(f *testing.F) {
+	f.Add([]byte("data: {\"usage\":{\"completion_tokens\":206}}\n\n"), 3)
+	f.Add([]byte("data: {\"timings\":{\"predicted_n\":1e400}}\n\n"), 0)
+	f.Fuzz(func(t *testing.T, stream []byte, cut int) {
+		if cut < 0 || cut > len(stream) {
+			cut = len(stream) / 2
+		}
+		var a answerTokens
+		a.feed(stream[:cut])
+		a.feed(stream[cut:])
+		if got, ok := a.count(); ok && got < 0 {
+			t.Fatalf("negative count %d", got)
+		}
+		if len(a.line) > maxCountLine {
+			t.Fatalf("line buffer %d bytes", len(a.line))
+		}
+	})
+}

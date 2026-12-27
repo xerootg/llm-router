@@ -161,10 +161,13 @@ about. Known scorers:
   prompt its own cache does not hold (the same cache `prefix_cache` would weigh), and to decode the
   expected answer length: a router-wide average of the answers it has streamed back, seeded from
   `placement.expected_output_tokens` (default 512) and capped by the request's own `max_tokens` (or
-  `estimate.default_max_tokens`). The average is counted in streamed events (data events less
-  framing, one per token on llama-server), the unit of the router's own decode measurement; an fwe
-  engine reports its decode rate in tokens per second, which matches only if it streams one token
-  per event. Answers that do not stream teach the average nothing. The score is relative to the
+  `estimate.default_max_tokens`). The average is in tokens, the unit of both decode rates: each
+  streamed answer adds the token count its backend reports in its stream, `usage.completion_tokens`
+  (sent when the request asks for `stream_options.include_usage`) or else `timings.predicted_n`
+  (llama-server's final chunk; an fwe engine's only when the request sets `timings_per_token`). A
+  stream that reports neither teaches the average nothing, and so does an answer that does not
+  stream. Event counts are not used: an engine that holds a tool call back streams it as a few
+  events. The score is relative to the
   candidates of the decision: the fastest candidate scores 1 and one predicted to take ten times
   longer scores 0.1, so the ratio of two predictions keeps its weight at every scale (a small
   difference in seconds on a small request weighs as much as a large one on a large request). A
@@ -241,7 +244,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends, `expected_output_tokens` (the answer length the latency scorer expects now) |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends, `expected_output_tokens` (the answer length, in tokens, the latency scorer expects now) |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |

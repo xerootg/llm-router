@@ -91,15 +91,14 @@ func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
 	l.b.RecordSample(l.Backend, s)
 }
 
-// RecordAnswer reports the length of a successful streamed answer in
-// streamed events (data events less framing), so the latency scorer expects
-// answers as long as the ones the router actually streams. Passthrough
-// requests are ignored.
-func (l *Lease) RecordAnswer(events int) {
-	if !l.tracked || events < 0 {
+// RecordAnswer reports the length in tokens of a successful streamed answer,
+// as the backend counted it, so the latency scorer expects answers as long
+// as the ones the router actually streams. Passthrough requests are ignored.
+func (l *Lease) RecordAnswer(tokens int) {
+	if !l.tracked || tokens < 0 {
 		return
 	}
-	l.b.recordAnswer(events)
+	l.b.recordAnswer(tokens)
 }
 
 // answerAlpha is the weight of each new answer in the answer-length average.
@@ -107,9 +106,9 @@ func (l *Lease) RecordAnswer(events int) {
 // so it moves slower than the rate averages.
 const answerAlpha = 0.1
 
-func (b *Balancer) recordAnswer(events int) {
+func (b *Balancer) recordAnswer(tokens int) {
 	b.mu.Lock()
-	b.answerTokens = b.answerTokens*(1-answerAlpha) + float64(events)*answerAlpha
+	b.answerTokens = b.answerTokens*(1-answerAlpha) + float64(tokens)*answerAlpha
 	b.mu.Unlock()
 }
 
@@ -145,7 +144,7 @@ type Balancer struct {
 	// scheduler-signals contract; its poll loops run from Run. nil otherwise.
 	fwe *fweSignals
 	// answerTokens is the router-wide average length of the answers it has
-	// streamed back, in streamed events, seeded from
+	// streamed back, in tokens, seeded from
 	// placement.expected_output_tokens. One average for the whole fleet:
 	// answer length belongs to the workload, and an average per backend would
 	// make the backend that happened to get the long answers look slower.
@@ -829,7 +828,7 @@ type Status struct {
 	QueueNormal     int             `json:"queue_normal"`
 	AffinityEntries int             `json:"affinity_entries"`
 	// ExpectedOutputTokens is the answer length the latency scorer currently
-	// expects, in streamed events, before a request's own cap applies.
+	// expects, in tokens, before a request's own cap applies.
 	ExpectedOutputTokens int `json:"expected_output_tokens"`
 }
 

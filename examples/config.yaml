@@ -88,9 +88,10 @@ long_prompt:
 #
 # expected_output_tokens seeds the answer length latency predicts with
 # (default 512): the router then follows the length of the answers it
-# streams back, counted in streamed events (data events less framing; one
-# per token on llama-server). Non-streamed answers teach it nothing. A
-# request's own max_tokens (or estimate.default_max_tokens) caps it.
+# streams back, in tokens, from the count the backend reports in its stream
+# (usage.completion_tokens, else timings.predicted_n). A stream without either,
+# and a non-streamed answer, teaches it nothing. A request's own max_tokens
+# (or estimate.default_max_tokens) caps it.
 # placement:
 #   scorers:
 #     queue: 2

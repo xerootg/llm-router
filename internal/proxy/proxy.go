@@ -432,6 +432,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	// A successful event stream is measured for its decode speed: the time
 	// from its first data event to its last, and the events in between.
 	var events sseEvents
+	var answer answerTokens
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
 	for {
@@ -443,6 +444,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
 				lease.RecordTiming(ttft, 0)
 				rl.add("ttft_ms", ttft.Milliseconds())
+			}
+			if streamed {
+				answer.feed(buf[:k])
 			}
 			if streamed && events.feed(buf[:k]) > 0 {
 				now := time.Now()
@@ -464,10 +468,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		}
 		if rerr == io.EOF {
 			if streamed {
-				// The whole answer arrived: its length, in the same events
-				// the decode speed counts, feeds the answer length the
-				// latency scorer expects.
-				lease.RecordAnswer(max(events.n-framingEvents, 0))
+				// The whole answer arrived: its length in tokens, when the
+				// backend reported one, feeds the answer length the latency
+				// scorer expects. Events are no stand-in: an engine that
+				// holds a tool call back sends it as one event.
+				if tokens, ok := answer.count(); ok {
+					lease.RecordAnswer(tokens)
+				}
 				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
 					lease.RecordTiming(0, tokPerSec)
