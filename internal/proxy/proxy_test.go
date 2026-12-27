@@ -488,6 +488,10 @@ func TestPassthroughAndAffinity(t *testing.T) {
 	c := chat(context.Background(), t, r.url, userKey, false, "remember me")
 	_, _ = io.Copy(io.Discard, c.Body)
 	_ = c.Body.Close()
+	// The proxy releases the lease, and so records affinity, in a deferred
+	// call after the answer is written: the client can finish reading first.
+	// Wait for the release, then check the entry exactly.
+	eventually(t, func() bool { return r.bal.Status().Backends[0].RouterInflight == 0 })
 	if r.bal.Status().AffinityEntries != 1 {
 		t.Fatal("affinity not recorded")
 	}
