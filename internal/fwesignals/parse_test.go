@@ -21,8 +21,8 @@ func TestParseGood(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if s.SchemaVersion == nil || *s.SchemaVersion != 3 {
-		t.Errorf("schema version = %v, want 3", s.SchemaVersion)
+	if s.SchemaVersion != "3" {
+		t.Errorf("schema version = %q, want 3", s.SchemaVersion)
 	}
 	if s.Draining != DrainingFalse {
 		t.Errorf("draining = %d, want false", s.Draining)
@@ -74,7 +74,7 @@ func TestParseSkipsUnknown(t *testing.T) {
 			t.Errorf("%s: parse: %v", patch.name, err)
 			continue
 		}
-		if got.SchemaVersion == nil || *got.SchemaVersion != 3 || got.Draining != DrainingFalse ||
+		if got.SchemaVersion != "3" || got.Draining != DrainingFalse ||
 			len(got.Slots) != 1 || got.Slots[0].CachedTokens != 140 ||
 			got.PrefillTokS == nil || *got.PrefillTokS != 912.4 {
 			t.Errorf("%s: parsed body lost known fields: %+v", patch.name, got)
@@ -217,6 +217,71 @@ func TestGeneratedBodiesParse(t *testing.T) {
 			if _, err := Parse(body); err != nil {
 				t.Errorf("schema %d draining %v: parse: %v", schema, draining, err)
 			}
+		}
+	}
+}
+
+// The five body shapes the reference router refuses and an earlier parse
+// credited. Each is good with one edit; good itself earns credit, so a
+// mutation that slipped through would show up as credit. A schema version
+// written as any number other than the literal 3 parses (it is a number) but
+// makes the body unusable; invalid UTF-8 and a lone surrogate escape are
+// parse failures wherever they sit, including in a field the router skips.
+func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
+	chain := []string{"a1b2c3d4e5f60718"}
+	base, err := Parse([]byte(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokens, _ := Credit(base, chain); tokens != 140 {
+		t.Fatalf("good earns %d, want 140: the rows below would prove nothing", tokens)
+	}
+	for _, lit := range []string{"3.0", "3e0", "30e-1"} {
+		t.Run("schema_version "+lit, func(t *testing.T) {
+			body := strings.Replace(good, `"schema_version":3,`, `"schema_version":`+lit+`,`, 1)
+			if body == good {
+				t.Fatal("substitution did not apply")
+			}
+			s, err := Parse([]byte(body))
+			if err != nil {
+				t.Fatalf("parse: %v (a number literal is a number; it should parse and be unusable)", err)
+			}
+			if s.Usable() {
+				t.Errorf("schema_version %s is usable, want only the literal 3", lit)
+			}
+			if tokens, _ := Credit(s, chain); tokens != 0 {
+				t.Errorf("schema_version %s earns %d, want 0", lit, tokens)
+			}
+		})
+	}
+	refused := []struct{ name, from, to string }{
+		{"invalid UTF-8 byte in a skipped field", `"state":"idle"`, "\"state\":\"id\xffle\""},
+		{"lone high surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\ud800le"`},
+		{"lone low surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\udc00le"`},
+		{"high surrogate followed by a non-surrogate escape", `"state":"idle"`, `"state":"\ud800A"`},
+		{"lone surrogate escape in an unknown key", `"queue_depth":0`, `"queue_depth":0,"x\ud800":1`},
+	}
+	for _, r := range refused {
+		t.Run(r.name, func(t *testing.T) {
+			body := strings.Replace(good, r.from, r.to, 1)
+			if body == good {
+				t.Fatal("substitution did not apply")
+			}
+			if _, err := Parse([]byte(body)); err == nil {
+				t.Errorf("parsed, want an error: %q", body)
+			}
+		})
+	}
+	// A proper surrogate pair, and a literal non-ASCII character, are valid.
+	for _, ok := range []string{`"state":"😀"`, `"state":"idlé"`} {
+		body := strings.Replace(good, `"state":"idle"`, ok, 1)
+		s, err := Parse([]byte(body))
+		if err != nil {
+			t.Errorf("%s: %v", ok, err)
+			continue
+		}
+		if tokens, _ := Credit(s, chain); tokens != 140 {
+			t.Errorf("%s: earns %d, want 140", ok, tokens)
 		}
 	}
 }

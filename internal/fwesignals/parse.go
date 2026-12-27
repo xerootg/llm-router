@@ -5,17 +5,20 @@ package fwesignals
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
+	"unicode/utf8"
 )
 
 // Signals is a parsed scheduler-signals body (schema version 3), the form
 // Credit and Rates read. Parse accepts a body once, when the poll stores it;
 // the readers then answer from the parsed form on every decision.
 //
-// Parse is strict where the contract is exact: the body must be one valid
-// JSON object, no key may repeat at any object level (a repeated key would
+// Parse is strict where the contract is exact: the body must be valid UTF-8
+// with no lone surrogate escape and one valid JSON object, no key may repeat
+// at any object level (a repeated key would
 // make the reader's view depend on which occurrence wins), and a known key
 // must carry the type the schema gives it. Unknown keys — including ones
 // that differ from a known key only in letter case — are skipped, so a
@@ -25,9 +28,12 @@ import (
 // state the readers refuse, so that refusal stays visible instead of
 // becoming a parse error.
 type Signals struct {
-	// SchemaVersion is the body's schema_version: nil when absent, null or
-	// not a number.
-	SchemaVersion *float64
+	// SchemaVersion is the body's schema_version number literal exactly as
+	// written ("" when absent or null). Only the literal 3 is the version
+	// the router speaks: 3.0, 3e0 and 30e-1 denote the same number but are
+	// not the integer the contract specifies, and the reference router
+	// refuses them.
+	SchemaVersion string
 	// Draining reports the draining field: false only when the field is
 	// present with the JSON value false. Missing and null read as absent —
 	// a body that does not say whether the server drains earns nothing.
@@ -59,7 +65,7 @@ const (
 // Usable reports whether a body may earn credit and rates at all: the schema
 // version the router speaks, and a server that says it is not draining.
 func (s *Signals) Usable() bool {
-	return s.SchemaVersion != nil && *s.SchemaVersion == 3 && s.Draining == DrainingFalse
+	return s.SchemaVersion == "3" && s.Draining == DrainingFalse
 }
 
 // Slot is one engine slot of a parsed body.
@@ -82,10 +88,20 @@ type Slot struct {
 	Hashes []string
 }
 
-// Parse reads one signals body. It fails when the body is not a single JSON
-// object, when any object repeats a key, or when a known key carries the
-// wrong type; the error names the reason.
+// Parse reads one signals body. It fails when the body is not valid UTF-8,
+// when any string escapes half of a surrogate pair, when the body is not a
+// single JSON object, when any object repeats a key, or when a known key
+// carries the wrong type; the error names the reason. The first two are
+// checked over the whole body before parsing, because encoding/json would
+// replace either with U+FFFD and accept the body, while RFC 8259 text must
+// be UTF-8 and the reference router refuses both.
 func Parse(body []byte) (*Signals, error) {
+	if !utf8.Valid(body) {
+		return nil, errors.New("body is not valid UTF-8")
+	}
+	if hasLoneSurrogate(string(body)) {
+		return nil, errors.New("body escapes a lone UTF-16 surrogate")
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	tok, err := dec.Token()
@@ -121,11 +137,7 @@ func decodeBody(dec *json.Decoder, s *Signals) error {
 				return fmt.Errorf("schema_version: %w", err)
 			}
 			if ok {
-				v, err := n.Float64()
-				if err != nil {
-					return fmt.Errorf("schema_version: %s is not a float64", n.String())
-				}
-				s.SchemaVersion = &v
+				s.SchemaVersion = n.String()
 			}
 		case "draining":
 			tok, err := dec.Token()

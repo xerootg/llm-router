@@ -190,10 +190,12 @@ the request body the same way (BLAKE3 over the RFC 8785 canonical JSON of the pa
 tools, seeded by the thinking-control settings), so a chain match is the engine's own report that
 it still holds those tokens. Credit is only given when a slot's whole published hash sequence is a
 prefix of the request's chain and the slot reports `reuse: full_resident_prefix`, never more than
-the slot's `cached_tokens`. A draining engine (or one that does not say whether it drains), a body that repeats
-a key or carries a known one with the wrong type (dropped like a failed poll), a request with
-thinking preservation off, and a non-canonical number in the request text (which leaves the
-request without a chain) earn nothing; fields the router does not know are skipped. The same body
+the slot's `cached_tokens`. A draining engine (or one that does not say whether it drains), a
+`schema_version` other than the literal `3` (`3.0` and `3e0` included), a body that is not valid
+UTF-8, escapes half of a surrogate pair, repeats a key, or carries a known key with the wrong type
+(the last four are dropped like a failed poll), a request with thinking preservation off, and a
+non-canonical number in the request text (which leaves the request without a chain) earn nothing;
+fields the router does not know are skipped. The same body
 supplies engine-measured prefill and decode rates for the `latency` scorer.
 
 A body describes the engine as its poll saw it, and the router keeps sending requests in between,
