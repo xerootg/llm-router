@@ -132,7 +132,8 @@ type LongPrompt struct {
 	// cache affinity does not cover; see affinity) at which a non-priority
 	// request prefers a fast_prefill backend that has a free slot. The default
 	// is 16000. The rule only fires when some backend sets fast_prefill; remove
-	// those flags (or raise this) to turn it off.
+	// those flags (or raise this) to turn it off. With placement.scorers
+	// configured the rule is off: the latency scorer replaces it.
 	Tokens int `yaml:"tokens"`
 }
 
@@ -165,11 +166,10 @@ type Placement struct {
 	//     latency scorer already counts the cache: prefix_cache and latency
 	//     must not both be weighted. The score is relative to the decision's
 	//     candidates: the fastest candidate scores 1 and one predicted to take
-	//     ten times longer scores 0.1. A
-	//     candidate without both rates measured scores 0 (with no measured
-	//     candidate, every candidate scores 0), and on an exact tie of the
-	//     total score a measured candidate beats an unmeasured one whatever
-	//     the configured order.
+	//     ten times longer scores 0.1. A candidate without both rates
+	//     measured scores 0 (with no measured candidate, every candidate
+	//     scores 0), and on an exact tie of the total score a measured
+	//     candidate beats an unmeasured one whatever the configured order.
 	Scorers map[string]float64 `yaml:"scorers"`
 	// AffinityMargin is how much better a non-affinity candidate's score must
 	// be (as a fraction of the full score range) before a request leaves the
@@ -186,7 +186,7 @@ type Placement struct {
 	// (one per token on llama-server). Non-streamed answers teach it
 	// nothing. A request's expected length is this average capped by its own
 	// output limit (max_tokens, or estimate.default_max_tokens when it sets
-	// none). Only read when the latency scorer is weighted.
+	// none). Only the latency scorer uses it.
 	ExpectedOutputTokens int `yaml:"expected_output_tokens"`
 	// SignalsSaltEnv names the environment variable holding the fleet salt for
 	// the fwe signal source (§Fleet salt of the scheduler-signals contract).
@@ -275,7 +275,8 @@ type Backend struct {
 	APIKeyEnv string `yaml:"api_key_env"`
 	// FastPrefill marks a backend with a much higher prompt throughput than the
 	// others: requests with a large uncached prompt prefer it while it has a
-	// free slot (see long_prompt).
+	// free slot (see long_prompt). It has no effect with placement.scorers
+	// configured: the latency scorer then compares measured prefill rates.
 	FastPrefill bool `yaml:"fast_prefill"`
 	// MaxBusySlots is the number of busy slots (a prompt being read or an
 	// answer being generated) at which the router stops starting new
@@ -289,7 +290,9 @@ type Backend struct {
 	// version 3) for prompt-cache prefixes and measured rates. Empty, the
 	// default, means the backend publishes no signals and the router estimates
 	// them as it does without the contract. A backend that cannot answer the
-	// signals request earns no cache credit from it.
+	// signals request earns no cache credit from it, and neither does any of
+	// its slots while a request the router sent there without credit is still
+	// running (the engine may evict any idle slot for it).
 	Signals  string   `yaml:"signals"`
 	Health   Health   `yaml:"health"`
 	Capacity Capacity `yaml:"capacity"`

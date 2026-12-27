@@ -50,7 +50,9 @@ affinity:
 # fast_prefill while that one has a fitting free slot (reason long_prompt) —
 # even against affinity, since moving the conversation re-reads its prompt once
 # at the fast backend and its cache is there afterwards. Small continuations
-# keep their cache affinity. No fast_prefill flag anywhere: no effect.
+# keep their cache affinity. No fast_prefill flag anywhere: no effect. With
+# placement.scorers configured (below) this rule is off: the latency scorer
+# replaces it.
 long_prompt:
   tokens: 16000
 
@@ -79,10 +81,10 @@ long_prompt:
 #     and latency cannot both be weighted (the router refuses to start).
 #
 # The weights below use latency for the cache and queue for load. queue
-# weighs more than latency so that a backend with no measured rates yet can
-# still win its first requests when the measured ones are busy (its latency
-# score is 0 until it is measured); one extra free slot is not enough for
-# that, a mostly idle backend against a mostly busy one is.
+# weighs more than latency so that a backend with no measured rates yet (its
+# latency score is 0 until it is measured) can still win its first requests:
+# one extra free slot is not enough for that, a mostly idle backend against
+# mostly busy measured ones is.
 #
 # expected_output_tokens seeds the answer length latency predicts with
 # (default 512): the router then follows the length of the answers it
@@ -129,7 +131,8 @@ backends:
   - name: large              # example: the higher-quality model, preferred
     url: http://backend-a.example:8080
     reserve_slots: 1         # slots kept free for priority clients
-    fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt)
+    fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt);
+                             # no effect with placement.scorers (latency compares measured rates)
     # signals: fwe             # poll GET /fwe/v1/signals (fwe scheduler-signals contract,
                              # schema 3) for real cache credit and engine-measured rates;
                              # needs placement.scorers. Poll interval = capacity.poll_interval

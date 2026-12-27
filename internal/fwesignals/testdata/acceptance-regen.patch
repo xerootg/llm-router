@@ -1,0 +1,70 @@
+diff --git a/crates/cli/src/serve/tests.rs b/crates/cli/src/serve/tests.rs
+index e8cab71..1b80242 100644
+--- a/crates/cli/src/serve/tests.rs
++++ b/crates/cli/src/serve/tests.rs
+@@ -1648,7 +1648,7 @@ fn merge(base: &Value, over: &Value) -> Value {
+ 
+ /// Runs one row: the first turn, whatever happens in between, then the router's credit for
+ /// the second turn against the engine's actual reuse. Returns `(credit, reused)`.
+-fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Error>> {
++fn run_rule_case(case: &RuleCase) -> Result<(u64, usize, String), Box<dyn std::error::Error>> {
+     let step = if case.cancel_first {
+         Duration::from_millis(20)
+     } else {
+@@ -1711,11 +1711,30 @@ fn run_rule_case(case: &RuleCase) -> Result<(u64, usize), Box<dyn std::error::Er
+         &case.second_extra,
+     );
+     let second_text = second.to_string();
+-    let credit = router_credit(&signals_now(addr)?, &second_text)?;
+-    let response = exchange(addr, &post("/v1/chat/completions", &second, Some(API_KEY)))?;
++    let signals_text = {
++        let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
++        let (status, body) = split_response(&response)?;
++        assert_eq!(status, 200, "{body}");
++        body.to_owned()
++    };
++    let credit = router_credit(&serde_json::from_str(&signals_text)?, &second_text)?;
++    let response = exchange(
++        addr,
++        &post_text("/v1/chat/completions", &second_text, Some(API_KEY)),
++    )?;
+     assert_eq!(split_response(&response)?.0, 200, "{response}");
+     let reused = *log.reused().last().ok_or("the second turn was admitted")?;
+-    Ok((credit, reused))
++    let record = format!(
++        "{{\"name\":{},\"first_body\":{},\"second_body\":{},\"signals\":{},\"credit\":{},\"reused\":{},\"expect_credit\":{}}}",
++        serde_json::to_string(case.name)?,
++        serde_json::to_string(&first_text)?,
++        serde_json::to_string(&second_text)?,
++        serde_json::to_string(&signals_text)?,
++        credit,
++        reused,
++        case.expect_credit
++    );
++    Ok((credit, reused, record))
+ }
+ 
+ /// The acceptance test of the signals contract: for a table of two-turn conversations, the
+@@ -1973,8 +1992,11 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
+         },
+     ];
+     let mut failures = Vec::new();
++    let mut records = String::new();
+     for case in &cases {
+-        let (credit, reused) = run_rule_case(case)?;
++        let (credit, reused, record) = run_rule_case(case)?;
++        records.push_str(&record);
++        records.push('\n');
+         eprintln!(
+             "governing rule | {:<62} | credit {credit:>4} | reused {reused:>4}",
+             case.name
+@@ -1986,6 +2008,9 @@ fn a_router_following_the_spec_never_overcounts() -> TestResult {
+             failures.push(format!("{}: expected a positive credit", case.name));
+         }
+     }
++    if let Ok(out) = std::env::var("FWE_ACCEPTANCE_OUT") {
++        std::fs::write(out, &records)?;
++    }
+     assert!(failures.is_empty(), "{failures:#?}");
+     Ok(())
+ }
