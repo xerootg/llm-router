@@ -282,6 +282,73 @@ func TestDecideScored(t *testing.T) {
 	}
 }
 
+// Every route names the chosen backend's matched slot, whichever rule chose
+// it, so the balancer records what the request takes; a decision that is not
+// a route, or a backend with no matched slot, names no slot.
+func TestDecideEveryRouteCarriesMatchedSlot(t *testing.T) {
+	sc := &ScorerWeights{Queue: 1, Latency: 1}
+	open := func(name string) View {
+		return View{Name: name, Healthy: true, Free: slots(4, m1), Reserve: 1, MaxCtx: m1}
+	}
+	capped := func(name string) View {
+		v := open(name)
+		v.BusySlots, v.MaxBusySlots = 1, 1
+		return v
+	}
+	sig := map[string]BackendSignals{
+		"first":  {CachedPrefix: 500, MatchedSlot: SlotAt(3), FreeSlots: 3, BusySlots: 1},
+		"second": {FreeSlots: 3, BusySlots: 1},
+	}
+	tests := []struct {
+		name   string
+		views  []View
+		req    Request
+		reason string
+		slot   SlotRef
+	}{
+		{
+			name:   "priority",
+			views:  []View{open("first"), open("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
+			reason: ReasonPriority, slot: SlotAt(3),
+		},
+		{
+			name:   "scored",
+			views:  []View{open("first"), open("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000},
+			reason: ReasonScored, slot: SlotAt(3),
+		},
+		{
+			// Nothing fits a new conversation; the affinity rule outside the
+			// scored path still routes it to its own backend.
+			name:   "affinity outside the scored path",
+			views:  []View{capped("first"), capped("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Affinity: "first"},
+			reason: ReasonAffinity, slot: SlotAt(3),
+		},
+		{
+			name:   "backend without a matched slot",
+			views:  []View{open("second"), open("first")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
+			reason: ReasonPriority, slot: SlotRef{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Policy{RejectSlack: 1.25, AllowDowngrade: true, Scorers: sc, AffinityMargin: 0.05}
+			d := Decide(tc.views, tc.req, p, sig)
+			if d.Action != Route || d.Reason != tc.reason || d.Slot != tc.slot {
+				t.Fatalf("got %v %q slot %v, want route %q slot %v", d.Action, d.Reason, d.Slot, tc.reason, tc.slot)
+			}
+		})
+	}
+	queued := Decide([]View{capped("first"), capped("second")}, Request{PromptTokens: 1000, NeedTokens: 2000},
+		Policy{RejectSlack: 1.25, Scorers: sc}, sig)
+	if queued.Action != Queue || queued.Slot != (SlotRef{}) {
+		t.Fatalf("queued decision = %v slot %v, want queue on no slot", queued.Action, queued.Slot)
+	}
+}
+
 func TestDecideNilSignalsKeepsPreferenceOrder(t *testing.T) {
 	// With scorers configured but no signals map (a source that returned
 	// nothing), the decision is the plain preference-order pick.

@@ -2,7 +2,7 @@
 
 package balancer
 
-import "time"
+import "strconv"
 
 // BackendSignals is one backend's measured or estimated state as the placement
 // scorers see it. Every field says what the router knows or can estimate right
@@ -11,11 +11,11 @@ type BackendSignals struct {
 	// CachedPrefix is how many tokens of this request's prompt the backend's
 	// prompt cache plausibly holds already.
 	CachedPrefix int
-	// MatchedSlot is the id of the slot that earned CachedPrefix, or -1 when
-	// no slot did. The balancer records a grant against it when the request
-	// is placed here, so the slot cannot earn credit again until a signals
-	// body polled after the grant is stored.
-	MatchedSlot int64
+	// MatchedSlot is the slot that earned CachedPrefix, or no slot (the zero
+	// value) when none did. The balancer records the route against it when
+	// the request is placed here, so the slot cannot earn credit again until
+	// a signals body shows the engine took the request or the request ended.
+	MatchedSlot SlotRef
 	// BusySlots and FreeSlots are the live capacity picture (the same numbers
 	// the view carries, so a source that has nothing better can copy them).
 	BusySlots int
@@ -43,11 +43,26 @@ type Sample struct {
 	DecodeTokS  float64
 }
 
-// GrantRecorder is the optional part of a signal source that tracks the slots
-// the router itself takes: a request granted with credit from a slot consumes
-// that slot until a signals body polled after the grant is stored.
-type GrantRecorder interface {
-	Grant(backend string, slot int64, at time.Time)
+// SlotRef names one signals slot by its id, or no slot. The zero value is no
+// slot, so a decision or a signals entry that never sets it can never name
+// slot 0 by accident; a slot is named only through SlotAt.
+type SlotRef struct {
+	id  int64
+	set bool
+}
+
+// SlotAt names the slot with the given id.
+func SlotAt(id int64) SlotRef { return SlotRef{id: id, set: true} }
+
+// ID returns the slot's id; ok is false for no slot.
+func (s SlotRef) ID() (id int64, ok bool) { return s.id, s.set }
+
+// String renders the slot id, or "none".
+func (s SlotRef) String() string {
+	if !s.set {
+		return "none"
+	}
+	return strconv.FormatInt(s.id, 10)
 }
 
 // Sampler is a SignalSource that learns from finished requests. The balancer

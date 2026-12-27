@@ -176,19 +176,34 @@ the request body the same way (BLAKE3 over the RFC 8785 canonical JSON of the pa
 tools, seeded by the thinking-control settings), so a chain match is the engine's own report that
 it still holds those tokens. Credit is only given when a slot's whole published hash sequence is a
 prefix of the request's chain and the slot reports `reuse: full_resident_prefix`, never more than
-the slot's `cached_tokens`, and never for a slot the router granted a request on since the body's
-poll started — the poll could not have seen the request take it — until a body polled after the
-grant arrives. A draining engine (or one that does not say whether it drains), a body that repeats
+the slot's `cached_tokens`. A draining engine (or one that does not say whether it drains), a body that repeats
 a key or carries a known one with the wrong type (dropped like a failed poll), a request with
 thinking preservation off, and a non-canonical number in the request text (which leaves the
 request without a chain) earn nothing; fields the router does not know are skipped. The same body
 supplies engine-measured prefill and decode rates for the `latency` scorer.
 
+A body describes the engine as its poll saw it, and the router keeps sending requests in between,
+so it remembers every request it sends to an fwe backend (whatever rule chose the backend, priority
+and passthrough requests included) until a stored body can no longer be wrong about it:
+
+- A request sent with credit from a slot takes that slot. The slot earns nothing more until a body
+  polled after the request was sent shows the slot busy or holding a different chain, or until the
+  request has ended and a body polled after it ended is stored. A poll that merely started after the
+  request was sent is not enough: the engine may not have taken the request yet.
+- A request sent without credit can evict any idle cached slot: the engine gives it the free slot it
+  admitted longest ago, cached or not, and the body does not say which slot that is. While such a
+  request is in flight, **no slot on that backend earns cache credit** until it has ended and a body
+  polled after it ended is stored. On a busy fwe backend this costs most of the cache credit for as
+  long as a request without credit (a new conversation, or a copy of a request whose slot is already
+  taken) is streaming there. The router accepts that cost rather than credit a slot the engine may
+  evict.
+
 While the signals poll fails, the backend keeps no signals at all: no cache credit and no rates,
 until the next successful poll. The same drop happens when the backend's health changes or a
 request to it fails to connect: a restarted process holds no cache, and a failing one cannot be
-trusted. `signals_age_ms` in `/status` shows how old the last successful poll is (fwe backends
-only).
+trusted. A poll already in flight when the body is dropped is discarded when it arrives. Requests
+still in flight at a drop stay remembered. `signals_age_ms` in `/status` shows how old the last
+successful poll is (fwe backends only).
 
 `placement.signals_salt_env` optionally names an env var holding a fleet-wide salt shared with the
 engines' signal publishing; with it set, request chains are hashed with that salt keyed, matching

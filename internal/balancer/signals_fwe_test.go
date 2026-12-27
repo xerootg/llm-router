@@ -263,11 +263,19 @@ backends:
 }
 
 // creditNow reads the fwe cache credit the scorer signals would give the
-// chain right now, as (tokens, matched slot).
+// chain right now, as (tokens, matched slot id or -1 for no slot).
 func creditNow(t *testing.T, b *Balancer, chain []string) (int, int64) {
 	t.Helper()
 	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain})
-	return sig["fweone"].CachedPrefix, sig["fweone"].MatchedSlot
+	return sig["fweone"].CachedPrefix, slotID(sig["fweone"].MatchedSlot)
+}
+
+// slotID flattens a slot reference for test messages: -1 for no slot.
+func slotID(s SlotRef) int64 {
+	if id, ok := s.ID(); ok {
+		return id
+	}
+	return -1
 }
 
 // A request the router granted on a slot consumes it: the second identical
@@ -300,8 +308,8 @@ func TestFweGrantConsumesSlot(t *testing.T) {
 	b.mu.Lock()
 	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain}, b.now())
 	b.mu.Unlock()
-	if d.Slot != -1 {
-		t.Errorf("second follow-up decision matched slot %d, want -1 (no slot may earn credit)", d.Slot)
+	if d.Slot != (SlotRef{}) {
+		t.Errorf("second follow-up decision matched slot %v, want none (no slot may earn credit)", d.Slot)
 	}
 
 	// A later poll (started after the grant) sees the slot free again and

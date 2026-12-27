@@ -385,7 +385,7 @@ func (b *Balancer) onHealthTransitionLocked(be *backend, state string) {
 	b.mTransitions.Inc(be.cfg.Name, state)
 	b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
 	if b.fwe != nil {
-		b.fwe.drop(be.cfg.Name)
+		b.fwe.drop(be.cfg.Name, b.now())
 	}
 	be.signalsAt = time.Time{}
 	b.dispatchLocked()
@@ -476,7 +476,7 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 		b.mu.Lock()
 		if err != nil {
 			failures++
-			b.fwe.drop(be.cfg.Name)
+			b.fwe.drop(be.cfg.Name, b.now())
 			be.signalsAt = time.Time{}
 			b.mSignalsErrors.Inc(be.cfg.Name)
 			if failures == 1 {
@@ -488,9 +488,12 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
 			}
 			failures = 0
-			b.fwe.store(be.cfg.Name, parsed, pollStart)
-			be.signalsAt = b.now()
-			b.dispatchLocked()
+			// A body whose poll started before a drop (a health change or a
+			// refused connection while it was in flight) is not stored.
+			if b.fwe.store(be.cfg.Name, parsed, pollStart) {
+				be.signalsAt = b.now()
+				b.dispatchLocked()
+			}
 		}
 		b.mu.Unlock()
 
@@ -595,13 +598,13 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 	} else {
 		be.passthrough++
 	}
-	// The slot whose cached prefix earned this backend the request is now
-	// taken by it: record the grant so the slot earns no credit for any
-	// later request until a body polled after now is stored.
-	if d.Slot >= 0 {
-		if g, ok := b.signals.(GrantRecorder); ok {
-			g.Grant(be.cfg.Name, d.Slot, now)
-		}
+	// Every request sent to an fwe backend may take a slot the stored body
+	// still calls idle: the one whose credit it was granted, or, without
+	// credit, whichever idle slot the engine evicts. Passthrough requests
+	// are recorded too, because the router cannot tell what a path it does
+	// not account does on the backend.
+	if b.fwe != nil {
+		b.fwe.routed(be.cfg.Name, l.id, d.Slot, now)
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -722,6 +725,9 @@ func (b *Balancer) release(l *Lease, served bool) {
 		l.be.passthrough--
 	}
 	b.maintDrainedLocked(l.be)
+	if b.fwe != nil {
+		b.fwe.released(l.Backend, l.id, b.now())
+	}
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
 	}
@@ -745,7 +751,7 @@ func (b *Balancer) ConnectFailed(name string) {
 			// reachable and may be gone. The stored body describes a backend
 			// that is no longer answering, so nothing earns credit from it.
 			if b.fwe != nil {
-				b.fwe.drop(name)
+				b.fwe.drop(name, b.now())
 			}
 			be.signalsAt = time.Time{}
 			select {

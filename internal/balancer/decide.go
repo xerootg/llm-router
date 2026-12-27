@@ -101,11 +101,12 @@ type Decision struct {
 	Index   int
 	Backend string
 	Reason  string
-	// Slot is the id of the signals slot whose cached prefix earned the
-	// backend its credit (-1 when none did). The balancer records a grant
-	// against it on placement, so the slot cannot earn credit again until a
-	// signals body polled after the grant is stored.
-	Slot int64
+	// Slot is the signals slot whose cached prefix earned the chosen backend
+	// its credit, or no slot (the zero value) when none did. Every route
+	// carries it, whichever rule chose the backend: the balancer records the
+	// route against it, so the slot cannot earn credit again while the
+	// request may still take it.
+	Slot SlotRef
 }
 
 // Policy holds the tunables of Decide.
@@ -167,8 +168,11 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 		return Decision{Action: Queue, Index: -1, Reason: ReasonNoHealthy}
 	}
 
+	// Every route names the chosen backend's matched slot, whichever rule
+	// picked it: a priority request or a preference-order pick takes the
+	// slot just as a scored one does.
 	route := func(i int, reason string) Decision {
-		return Decision{Action: Route, Index: i, Backend: views[i].Name, Reason: reason, Slot: -1}
+		return Decision{Action: Route, Index: i, Backend: views[i].Name, Reason: reason, Slot: sig[views[i].Name].MatchedSlot}
 	}
 
 	if r.Priority {
@@ -206,7 +210,6 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 			if affWon {
 				d.Reason = ReasonAffinity
 			}
-			d.Slot = sig[views[i].Name].MatchedSlot
 			return d
 		}
 	}
