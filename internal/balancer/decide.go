@@ -2,6 +2,8 @@
 
 package balancer
 
+import "github.com/xerootg/llm-router/internal/fwesignals"
+
 // Action is what to do with a request.
 type Action int
 
@@ -98,6 +100,11 @@ type Request struct {
 	// request has no chain. Only the fwe signal source reads it, to match the
 	// prefixes the backends report; nil earns no fwe cache credit.
 	Chain []string
+	// Unpinned lists backends that get no fwe credit and no pin in this
+	// decision: the router has given up pinning them for this request (their
+	// slots kept conflicting with a pin it sent). The backends' rates still
+	// reach the scorers.
+	Unpinned map[string]bool
 }
 
 // Decision is the routing outcome.
@@ -107,12 +114,14 @@ type Decision struct {
 	Index   int
 	Backend string
 	Reason  string
-	// Slot is the signals slot whose cached prefix earned the chosen backend
-	// its credit, or no slot (the zero value) when none did. Every route
-	// carries it, whichever rule chose the backend: the balancer records the
-	// route against it, so the slot cannot earn credit again while the
-	// request may still take it.
-	Slot SlotRef
+	// Pin names the fwe slot the decision counted on and Pinned says there is
+	// one; Credit is the CachedPrefix the decision counted on the chosen
+	// backend. Every route carries all three, whichever rule chose the
+	// backend: the grant spends the pin, so the slot cannot be counted again
+	// until a signals body proves the request took effect there.
+	Pin    fwesignals.Pin
+	Pinned bool
+	Credit int
 }
 
 // Policy holds the tunables of Decide.
@@ -174,11 +183,12 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 		return Decision{Action: Queue, Index: -1, Reason: ReasonNoHealthy}
 	}
 
-	// Every route names the chosen backend's matched slot, whichever rule
-	// picked it: a priority request or a preference-order pick takes the
-	// slot just as a scored one does.
+	// Every route carries the chosen backend's pin, pinned flag and credit,
+	// whichever rule picked it: a priority request or a preference-order pick
+	// takes the slot just as a scored one does.
 	route := func(i int, reason string) Decision {
-		return Decision{Action: Route, Index: i, Backend: views[i].Name, Reason: reason, Slot: sig[views[i].Name].MatchedSlot}
+		s := sig[views[i].Name]
+		return Decision{Action: Route, Index: i, Backend: views[i].Name, Reason: reason, Pin: s.Pin, Pinned: s.Pinned, Credit: s.CachedPrefix}
 	}
 
 	if r.Priority {

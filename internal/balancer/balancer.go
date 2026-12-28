@@ -41,6 +41,10 @@ type Ask struct {
 	// caller when an fwe signal source is in the fleet. It rides along so a
 	// queued request keeps the chain of the body it was admitted with.
 	Chain []string
+	// Unpinned lists backends that get no fwe credit and no pin in this
+	// request's decision (the router has stopped pinning them for it). Set
+	// by the proxy path when a backend kept refusing the request's pin.
+	Unpinned map[string]bool
 }
 
 // Lease is a granted backend for one request. Release it when the response ends.
@@ -50,21 +54,39 @@ type Lease struct {
 	Reason  string
 	// Queued is how long the request waited for this lease.
 	Queued time.Duration
+	// Pin is the fwe slot pin that was spent when the lease was granted,
+	// Pinned says there is one, and Credit is the cached prefix the decision
+	// counted on the backend. The proxy sends the pin with the request and
+	// reports back, through NotAdmitted, when the engine never admitted it.
+	Pin    fwesignals.Pin
+	Pinned bool
+	Credit int
 
-	id       uint64
-	b        *Balancer
-	be       *backend
-	start    time.Time
-	need     int
-	prompt   int
-	convKey  string
-	once     sync.Once
-	tracked  bool
-	priority bool
+	id          uint64
+	b           *Balancer
+	be          *backend
+	start       time.Time
+	need        int
+	prompt      int
+	convKey     string
+	once        sync.Once
+	tracked     bool
+	priority    bool
+	notAdmitted bool
 	// seen and expectBusy track when /slots starts to show the lease
 	// (backend.observe). Guarded by Balancer.mu.
 	seen       bool
 	expectBusy int
+}
+
+// NotAdmitted reports that the engine never admitted the request this lease
+// was granted for: the backend refused it in a way that proves no admission
+// took place (a connection error, or a refusal the engine sends before it
+// would run the request). Release then gives the spent pin back at once, so
+// the slot can be chosen again without waiting for a poll. Call it before
+// Release, from the same request path.
+func (l *Lease) NotAdmitted() {
+	l.notAdmitted = true
 }
 
 // Release returns the slot. served reports a successful response, which
@@ -414,7 +436,7 @@ func (b *Balancer) onHealthTransitionLocked(be *backend, state string) {
 	b.mTransitions.Inc(be.cfg.Name, state)
 	b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
 	if b.fwe != nil {
-		b.fwe.drop(be.cfg.Name, b.now())
+		b.fwe.drop(be.cfg.Name)
 	}
 	be.signalsAt = time.Time{}
 	b.dispatchLocked()
@@ -489,9 +511,6 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 	interval := be.cfg.Capacity.PollInterval.D()
 	failures := 0
 	for {
-		// The poll start time, not its store time, decides whether the body
-		// could have observed a request the router granted meanwhile.
-		pollStart := b.now()
 		body, err := be.pollSignals(ctx, b.client)
 		if ctx.Err() != nil {
 			return
@@ -505,7 +524,7 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 		b.mu.Lock()
 		if err != nil {
 			failures++
-			b.fwe.drop(be.cfg.Name, b.now())
+			b.fwe.drop(be.cfg.Name)
 			be.signalsAt = time.Time{}
 			b.mSignalsErrors.Inc(be.cfg.Name)
 			if failures == 1 {
@@ -517,12 +536,9 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
 			}
 			failures = 0
-			// A body whose poll started before a drop (a health change or a
-			// refused connection while it was in flight) is not stored.
-			if b.fwe.store(be.cfg.Name, parsed, pollStart) {
-				be.signalsAt = b.now()
-				b.dispatchLocked()
-			}
+			b.fwe.store(be.cfg.Name, parsed)
+			be.signalsAt = b.now()
+			b.dispatchLocked()
 		}
 		b.mu.Unlock()
 
@@ -534,6 +550,7 @@ func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
+		case <-be.signalsPoke:
 		}
 	}
 }
@@ -559,6 +576,7 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 		Affinity:     be,
 		Exclude:      a.Exclude,
 		Chain:        a.Chain,
+		Unpinned:     a.Unpinned,
 		// The latency scorer caps this by the request's own output limit.
 		ExpectedOutputTokens: int(math.Round(b.answerTokens)),
 	}
@@ -622,6 +640,9 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		convKey:  a.ConversationKey,
 		tracked:  !a.Passthrough,
 		priority: a.Priority,
+		Pin:      d.Pin,
+		Pinned:   d.Pinned,
+		Credit:   d.Credit,
 	}
 	if l.tracked {
 		l.expectBusy = be.expectedBusy(now)
@@ -629,13 +650,11 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 	} else {
 		be.passthrough++
 	}
-	// Every request sent to an fwe backend may take a slot the stored body
-	// still calls idle: the one whose credit it was granted, or, without
-	// credit, whichever idle slot the engine evicts. Passthrough requests
-	// are recorded too, because the router cannot tell what a path it does
-	// not account does on the backend.
-	if b.fwe != nil {
-		b.fwe.routed(be.cfg.Name, l.id, d.Slot, now)
+	// A pinned grant spends its pin at once: from here until a signals body
+	// proves otherwise, the pinned slot may be taken by this request and
+	// earns nothing more.
+	if b.fwe != nil && d.Pinned {
+		b.fwe.spend(be.cfg.Name, d.Pin)
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -756,8 +775,11 @@ func (b *Balancer) release(l *Lease, served bool) {
 		l.be.passthrough--
 	}
 	b.maintDrainedLocked(l.be)
-	if b.fwe != nil {
-		b.fwe.released(l.Backend, l.id, b.now())
+	// A lease the engine never admitted gives its pin back: the slot it named
+	// can be chosen again at once, without waiting for a body to prove the
+	// request never took effect.
+	if b.fwe != nil && l.Pinned && l.notAdmitted {
+		b.fwe.unspend(l.Backend, l.Pin)
 	}
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
@@ -767,6 +789,14 @@ func (b *Balancer) release(l *Lease, served bool) {
 	if l.tracked {
 		select {
 		case l.be.poke <- struct{}{}:
+		default:
+		}
+	}
+	// The release may have freed a pinned slot: wake the signals poll so the
+	// next decision can pin it again without waiting out the interval.
+	if l.be.cfg.Signals == "fwe" {
+		select {
+		case l.be.signalsPoke <- struct{}{}:
 		default:
 		}
 	}
@@ -782,7 +812,7 @@ func (b *Balancer) ConnectFailed(name string) {
 			// reachable and may be gone. The stored body describes a backend
 			// that is no longer answering, so nothing earns credit from it.
 			if b.fwe != nil {
-				b.fwe.drop(name, b.now())
+				b.fwe.drop(name)
 			}
 			be.signalsAt = time.Time{}
 			select {

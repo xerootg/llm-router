@@ -52,16 +52,21 @@ type backend struct {
 
 	poke       chan struct{}
 	healthPoke chan struct{}
+	// signalsPoke wakes the scheduler-signals poll loop early, so a slot a
+	// release just freed can be pinned again without waiting out the poll
+	// interval. Capacity 1: a pending wake covers any number of releases.
+	signalsPoke chan struct{}
 }
 
 func newBackend(cfg config.Backend, idx int) *backend {
 	return &backend{
-		cfg:        cfg,
-		idx:        idx,
-		hyst:       Hysteresis{Fall: cfg.Health.Fall, Rise: cfg.Health.Rise, Healthy: cfg.Health.Initial == "up"},
-		leases:     map[uint64]*Lease{},
-		poke:       make(chan struct{}, 1),
-		healthPoke: make(chan struct{}, 1),
+		cfg:         cfg,
+		idx:         idx,
+		hyst:        Hysteresis{Fall: cfg.Health.Fall, Rise: cfg.Health.Rise, Healthy: cfg.Health.Initial == "up"},
+		leases:      map[uint64]*Lease{},
+		poke:        make(chan struct{}, 1),
+		healthPoke:  make(chan struct{}, 1),
+		signalsPoke: make(chan struct{}, 1),
 	}
 }
 

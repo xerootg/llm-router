@@ -15,6 +15,10 @@ import (
 	"github.com/xerootg/llm-router/internal/fwesignals"
 )
 
+// testInstance is the instance name the test bodies publish; a fake 16-hex
+// process name, not a real one.
+const testInstance = "9c41e07a5b3d2f18"
+
 // fweSignalsBody builds the signals body of a backend whose slot holds the
 // chain of chatBody (as if the slot's last request was this one), with
 // cachedTokens reported as resident.
@@ -26,19 +30,19 @@ func fweSignalsBody(t *testing.T, chatBody []byte, cachedTokens int) []byte {
 		h, _ := json.Marshal(hashes)
 		prefix = fmt.Sprintf(`{"hashes":%s,"tokens":[%d]}`, h, cachedTokens)
 	}
-	return []byte(fmt.Sprintf(`{"schema_version":3,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[{"id":0,"state":"idle","n_ctx":100000,"cached_tokens":%d,"reuse":"full_resident_prefix","prefix":%s}]}`, cachedTokens, prefix))
+	return []byte(fmt.Sprintf(`{"schema_version":5,"instance":%q,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[{"id":0,"epoch":1,"state":"idle","n_ctx":100000,"cached_tokens":%d,"reuse":"full_resident_prefix","prefix":%s}]}`, testInstance, cachedTokens, prefix))
 }
 
 // storeFwe parses a signals body and stores it as a backend's last good one,
 // the way the poll loop does: the body is parsed once at store, and a body
 // that does not parse never gets stored at all.
-func storeFwe(t *testing.T, b *Balancer, name string, body []byte, pollStart time.Time) {
+func storeFwe(t *testing.T, b *Balancer, name string, body []byte) {
 	t.Helper()
 	parsed, err := fwesignals.Parse(body)
 	if err != nil {
 		t.Fatalf("parse signals body for %s: %v", name, err)
 	}
-	b.fwe.store(name, parsed, pollStart)
+	b.fwe.store(name, parsed)
 }
 
 const fweScorerYAML = `
@@ -65,7 +69,7 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 	if len(chain) != 1 {
 		t.Fatalf("chain = %v", chain)
 	}
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), b.now())
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
 	// The plain backend measures the same rates the fwe body reports, so the
 	// two differ only in the cache credit (an unmeasured backend would lose
 	// on latency alone).
@@ -75,7 +79,10 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 	if l.Backend != "fweone" {
 		t.Errorf("request with a matching chain went to %s, want fweone", l.Backend)
 	}
-	l.Release(false)
+	if !l.Pinned || l.Credit != 140 || l.Pin.ID != 0 {
+		t.Errorf("lease pin = %v/%v credit %d, want pinned slot 0 at credit 140", l.Pin, l.Pinned, l.Credit)
+	}
+	l.Release(true)
 
 	l = acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300})
 	if l.Backend != "plain" {
@@ -93,15 +100,16 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 }
 
 // The rates of the signals body reach the scorer signals, bucketed by the
-// view's busy slots; a backend without a fresh body reads as unknown.
+// view's busy slots; a backend without a usable body reads as unknown until
+// the router has measured it.
 func TestFweSignalsRates(t *testing.T) {
 	b, _ := newTestBalancer(t, fweScorerYAML)
 	if got := b.signals.Signals(b.views(b.now()), Request{}); got["fweone"].PrefillTokS != 0 {
 		t.Errorf("prefill rate without a stored body = %v, want unknown (0)", got["fweone"].PrefillTokS)
 	}
 	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 0), b.now())
-	storeFwe(t, b, "plain", []byte(`{"schema_version":3}`), b.now())
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 0))
+	storeFwe(t, b, "plain", []byte(`{"schema_version":5}`))
 	got := b.signals.Signals(b.views(b.now()), Request{})
 	if got["fweone"].PrefillTokS != 900 || got["fweone"].DecodeTokS != 30 {
 		t.Errorf("rates = %v/%v, want 900/30 for an idle view", got["fweone"].PrefillTokS, got["fweone"].DecodeTokS)
@@ -112,7 +120,7 @@ func TestFweSignalsRates(t *testing.T) {
 		t.Errorf("non-fwe backend read a signals rate: %v", got["plain"].PrefillTokS)
 	}
 	// One busy slot reads the decode rate of bucket 1, split over its streams.
-	storeFwe(t, b, "fweone", []byte(`{"schema_version":3,"draining":false,"rates":{"prefill_tok_s":900,"decode_tok_s":[30,19]},"slots":[]}`), b.now())
+	storeFwe(t, b, "fweone", []byte(fmt.Sprintf(`{"schema_version":5,"instance":%q,"draining":false,"rates":{"prefill_tok_s":900,"decode_tok_s":[30,19]},"slots":[]}`, testInstance)))
 	views := b.views(b.now())
 	for i := range views {
 		if views[i].Name == "fweone" {
@@ -124,18 +132,26 @@ func TestFweSignalsRates(t *testing.T) {
 	}
 }
 
-// Finished requests teach the estimator nothing about fwe backends: the
-// engine publishes its own rates.
-func TestFweSignalsRecordSkipsFwe(t *testing.T) {
+// Finished requests teach every backend's estimator, fwe backends included:
+// while the body is usable the Signals entry reads only the body's rates,
+// and without one the router's own measurements keep the estimate alive.
+func TestFweSignalsRecordFeedsFweFallback(t *testing.T) {
 	b, _ := newTestBalancer(t, fweScorerYAML)
 	b.signals.Record("fweone", Sample{PrefillTokS: 50, DecodeTokS: 5})
 	b.signals.Record("plain", Sample{PrefillTokS: 50, DecodeTokS: 5})
 	got := b.signals.Signals(b.views(b.now()), Request{})
-	if got["fweone"].PrefillTokS != 0 {
-		t.Errorf("fwe backend learned a router-observed rate: %v", got["fweone"].PrefillTokS)
+	if got["fweone"].PrefillTokS != 50 {
+		t.Errorf("fwe backend without a body must read the router-observed rate, got %v", got["fweone"].PrefillTokS)
 	}
-	if got["plain"].PrefillTokS == 0 {
+	if got["plain"].PrefillTokS != 50 {
 		t.Errorf("plain backend must keep learning from router observations")
+	}
+	// A usable body replaces the estimate with the engine's own rates.
+	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 0))
+	got = b.signals.Signals(b.views(b.now()), Request{})
+	if got["fweone"].PrefillTokS != 900 {
+		t.Errorf("fwe backend with a body read %v, want only the body's rates", got["fweone"].PrefillTokS)
 	}
 }
 
@@ -211,7 +227,7 @@ func TestFweSignalsLoopDropsUnparsableBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if corrupt.Load() {
 			// Valid JSON, but the schema_version key is repeated.
-			_, _ = w.Write([]byte(`{"schema_version":3,"schema_version":3,"draining":false}`))
+			_, _ = w.Write([]byte(`{"schema_version":5,"schema_version":5,"draining":false}`))
 			return
 		}
 		_, _ = w.Write(fweSignalsBody(t, chat, 140))
@@ -266,34 +282,28 @@ backends:
 	}
 }
 
-// creditNow reads the fwe cache credit the scorer signals would give the
-// chain right now, as (tokens, matched slot id or -1 for no slot).
-func creditNow(t *testing.T, b *Balancer, chain []string) (int, int64) {
+// pinNow reads the fwe placement the scorer signals would give the chain
+// right now, as (credit, pin, pinned).
+func pinNow(t *testing.T, b *Balancer, chain []string) (int, fwesignals.Pin, bool) {
 	t.Helper()
 	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain})
-	return sig["fweone"].CachedPrefix, slotID(sig["fweone"].MatchedSlot)
+	return sig["fweone"].CachedPrefix, sig["fweone"].Pin, sig["fweone"].Pinned
 }
 
-// slotID flattens a slot reference for test messages: -1 for no slot.
-func slotID(s SlotRef) int64 {
-	if id, ok := s.ID(); ok {
-		return id
-	}
-	return -1
-}
-
-// A request the router granted on a slot consumes it: the second identical
+// A request the router granted on a pin spends it: the second identical
 // follow-up of a finished conversation must earn no credit, because the
-// stored body was polled before the grant and cannot know the slot is taken.
-// Credit returns once a body polled after the grant is stored.
-func TestFweGrantConsumesSlot(t *testing.T) {
-	b, now := newTestBalancer(t, fweScorerYAML)
+// stored body was polled before the grant and cannot show the request took
+// the slot. Credit returns only once a body shows the slot moved past the
+// pinned epoch (the engine admitted the request, which retires the slot's
+// old admission).
+func TestFweGrantSpendsPinUntilBodyProvesIt(t *testing.T) {
+	b, _ := newTestBalancer(t, fweScorerYAML)
 	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 	chain := fwesignals.Chain(chat, "")
 	if len(chain) != 1 {
 		t.Fatalf("chain = %v", chain)
 	}
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), *now)
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
 
 	// The conversation finishes a turn on the slot.
 	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
@@ -302,46 +312,35 @@ func TestFweGrantConsumesSlot(t *testing.T) {
 	}
 	l.Release(true)
 
-	// The next identical follow-up finds the slot taken.
-	if tokens, slot := creditNow(t, b, chain); tokens != 0 || slot != -1 {
-		t.Errorf("second follow-up credit = %d on slot %d, want 0 on -1: the router credited a slot it had already given away", tokens, slot)
+	// The next identical follow-up finds the slot spent.
+	if tokens, pin, pinned := pinNow(t, b, chain); tokens != 0 || pinned {
+		t.Errorf("second follow-up credit = %d pinned %v, want 0 unpinned: the router credited a slot it had already given away", tokens, pin)
 	}
 
-	// The decision itself names the slot it matched, so the grant hook can
-	// record exactly what was given away.
-	b.mu.Lock()
-	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain}, b.now())
-	b.mu.Unlock()
-	if d.Slot != (SlotRef{}) {
-		t.Errorf("second follow-up decision matched slot %v, want none (no slot may earn credit)", d.Slot)
+	// A newer body that still shows the slot at the pinned epoch proves
+	// nothing (the request may not have been admitted yet): the pin stays
+	// spent.
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
+	if tokens, _, pinned := pinNow(t, b, chain); tokens != 0 || pinned {
+		t.Errorf("credit after a body at the same epoch = %d, want 0", tokens)
 	}
 
-	// A later poll (started after the grant) sees the slot free again and
-	// its body re-earns the credit.
-	*now = now.Add(time.Second)
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), *now)
-	if tokens, slot := creditNow(t, b, chain); tokens != 140 || slot != 0 {
-		t.Errorf("credit after a newer poll = %d on slot %d, want 140 on 0", tokens, slot)
+	// A body that shows the slot at a later epoch (the engine admitted the
+	// request) retires the pin, and the slot's new cache earns credit again.
+	storeFwe(t, b, "fweone", []byte(fmt.Sprintf(`{"schema_version":5,"instance":%q,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[{"id":0,"epoch":2,"state":"idle","n_ctx":100000,"cached_tokens":140,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[140]}}]}`, testInstance, mustChainJSON(t, chat))))
+	if tokens, pin, pinned := pinNow(t, b, chain); tokens != 140 || !pinned || pin.ID != 0 || pin.Epoch != 2 {
+		t.Errorf("credit after a newer epoch = %d pinned %v pin %v, want 140 on slot 0 epoch 2", tokens, pinned, pin)
 	}
 }
 
-// A poll that started before the grant must not lift the suppression even
-// when it is stored after it: only the poll's start time decides whether it
-// could have seen the request take the slot.
-func TestFweGrantSuppressesUntilNewerPollStart(t *testing.T) {
-	b, now := newTestBalancer(t, fweScorerYAML)
-	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
-	chain := fwesignals.Chain(chat, "")
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), *now)
-	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
-	l.Release(true)
-
-	// A stale body polled before the grant arrives late: it must not
-	// re-earn credit for the granted slot.
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), *now)
-	if tokens, slot := creditNow(t, b, chain); tokens != 0 || slot != -1 {
-		t.Errorf("credit after re-storing a body polled at the grant time = %d on slot %d, want 0 on -1", tokens, slot)
+// mustChainJSON renders a chain as the JSON array a signals prefix carries.
+func mustChainJSON(t *testing.T, chat []byte) string {
+	t.Helper()
+	h, err := json.Marshal(fwesignals.Chain(chat, ""))
+	if err != nil {
+		t.Fatal(err)
 	}
+	return string(h)
 }
 
 // When the health state flips, everything the router believes the backend
@@ -350,9 +349,9 @@ func TestFweHealthTransitionDropsBody(t *testing.T) {
 	b, _ := newTestBalancer(t, fweScorerYAML)
 	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 	chain := fwesignals.Chain(chat, "")
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), b.now())
-	if tokens, slot := creditNow(t, b, chain); tokens != 140 || slot != 0 {
-		t.Fatalf("credit before the transition = %d on slot %d, want 140 on 0", tokens, slot)
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
+	if tokens, _, pinned := pinNow(t, b, chain); tokens != 140 || !pinned {
+		t.Fatalf("credit before the transition = %d pinned %v, want 140 pinned", tokens, pinned)
 	}
 	var be *backend
 	for _, cand := range b.backends {
@@ -366,8 +365,8 @@ func TestFweHealthTransitionDropsBody(t *testing.T) {
 	b.mu.Lock()
 	b.onHealthTransitionLocked(be, "down")
 	b.mu.Unlock()
-	if tokens, _ := creditNow(t, b, chain); tokens != 0 {
-		t.Errorf("credit after a health transition = %d, want 0 (the body no longer describes the backend)", tokens)
+	if tokens, _, pinned := pinNow(t, b, chain); tokens != 0 || pinned {
+		t.Errorf("credit after a health transition = %d pinned %v, want none (the body no longer describes the backend)", tokens, pinned)
 	}
 	b.mu.Lock()
 	zero := be.signalsAt.IsZero()
@@ -383,12 +382,12 @@ func TestFweConnectFailedDropsBody(t *testing.T) {
 	b, _ := newTestBalancer(t, fweScorerYAML)
 	chat := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 	chain := fwesignals.Chain(chat, "")
-	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140), b.now())
-	if tokens, _ := creditNow(t, b, chain); tokens != 140 {
+	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
+	if tokens, _, _ := pinNow(t, b, chain); tokens != 140 {
 		t.Fatalf("credit before the connection error = %d, want 140", tokens)
 	}
 	b.ConnectFailed("fweone")
-	if tokens, _ := creditNow(t, b, chain); tokens != 0 {
+	if tokens, _, _ := pinNow(t, b, chain); tokens != 0 {
 		t.Errorf("credit after a refused connection = %d, want 0", tokens)
 	}
 }

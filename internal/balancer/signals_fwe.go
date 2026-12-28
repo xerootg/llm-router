@@ -3,69 +3,53 @@
 package balancer
 
 import (
-	"slices"
 	"sync"
-	"time"
 
 	"github.com/xerootg/llm-router/internal/fwesignals"
 )
 
 // fweSignals is the placement signal source for a fleet that includes backends
-// publishing the fwe scheduler-signals contract (schema version 3): each such
-// backend is polled for its slot table, and the last good body answers two of
-// the scorers' questions — how much of this request's prompt the engine still
-// holds (the cache credit the request's chain earns, never more than the
-// engine reuses) and what the engine measures for prefill and decode at the
-// current load. Backends without the contract keep the llama-server
-// estimator, so a fleet can mix both kinds.
+// publishing the fwe scheduler-signals contract (schema version 5): each such
+// backend is polled for its slot table, and the last good body answers three
+// of the scorers' questions — how much of this request's prompt the engine
+// still holds (the cache credit the request's chain earns, never more than the
+// engine reuses), which slot the request should be pinned to, and what the
+// engine measures for prefill and decode at the current load. Backends without
+// the contract keep the llama-server estimator, so a fleet can mix both kinds.
 //
 // A stored body describes the engine as the poll saw it, and the router keeps
-// sending requests between polls. Every request routed to an fwe backend is
-// remembered as pending until a stored body can no longer be wrong about it:
+// sending requests between polls. The router closes that gap with the engine's
+// own admission contract: a request sent with a pin takes its slot at finish
+// time, so the pin is recorded as spent the moment it is granted, and a slot
+// that is spent earns nothing until a body shows the pin took effect or is no
+// longer possible:
 //
-//   - A request routed with credit from a slot (a grant) takes that slot: the
-//     slot earns nothing more until a body polled after the grant shows the
-//     slot busy or holding a different chain (the engine took the request),
-//     or the request's lease has ended and a body polled after the release is
-//     stored. A poll that merely started after the grant is not enough: the
-//     engine may not have admitted the request yet.
-//   - A request routed without credit can evict any idle cached slot: the
-//     engine admits it to the free slot admitted longest ago, cached or not,
-//     and the body does not say which slot that is. While such a request is
-//     pending no slot on that backend earns credit, until its lease has ended
-//     and a body polled after the release is stored. On a busy backend this
-//     costs most of its cache credit while a request without credit streams
-//     there; the rule never credits a slot the engine may evict.
+//   - A body polled after the grant that still shows the slot idle at the
+//     pinned epoch proves nothing (the engine may not have admitted the
+//     request yet); the pin stays spent.
+//   - A body that shows the slot at a different epoch, or gone, means the
+//     engine moved that slot past the pin: the pin cannot take effect any
+//     more, and the entry is dropped.
+//   - A body from a different instance means the process restarted; every
+//     spent pin of that backend is dropped with it.
+//   - A lease released without the engine ever admitting its request (a
+//     connection error, a refused slot) gives its pin back at once, so the
+//     slot can be chosen again without waiting for a poll.
 //
-// A body is also dropped outright when the backend's health changes or a
-// request to it fails to connect: a restarted process holds no cache, and a
-// failing one cannot be trusted. A drop fences the polls already in flight:
-// a body whose poll started at or before the drop is never stored after it.
+// A body is dropped outright when the backend's health changes, a request to
+// it fails to connect, or a poll fails: a restarted process holds no cache,
+// and a failing one cannot be trusted.
 type fweSignals struct {
 	// fwe names the backends whose signals come from the contract.
 	fwe   map[string]bool
 	llama *llamaSignals
 
-	mu        sync.Mutex
-	bodies    map[string]*fwesignals.Signals
-	pollStart map[string]time.Time
-	// fence is the time of a backend's last drop: a body whose poll started
-	// at or before it is refused.
-	fence map[string]time.Time
-	// pending holds the requests routed to each backend that a stored body
-	// may not reflect yet, by lease id.
-	pending map[string]map[uint64]*pendingRoute
-}
-
-// pendingRoute is one request routed to an fwe backend.
-type pendingRoute struct {
-	at time.Time
-	// slot is the slot whose credit the request was granted (no slot when it
-	// had none); hashes is that slot's chain in the body the grant read.
-	slot   SlotRef
-	hashes []string
-	// released is when the request's lease ended (zero while it runs).
-	released time.Time
+	mu     sync.Mutex
+	bodies map[string]*fwesignals.Signals
+	// spent holds, per backend, the pins the router has granted that the
+	// stored body cannot show the effect of yet: slot id to the epoch the
+	// pin named. A nil map spends nothing.
+	spent map[string]map[int64]uint64
 }
 
 func newFweSignals(fwe []string) *fweSignals {
@@ -74,133 +58,95 @@ func newFweSignals(fwe []string) *fweSignals {
 		names[n] = true
 	}
 	return &fweSignals{
-		fwe:       names,
-		llama:     newLlamaSignals(),
-		bodies:    map[string]*fwesignals.Signals{},
-		pollStart: map[string]time.Time{},
-		fence:     map[string]time.Time{},
-		pending:   map[string]map[uint64]*pendingRoute{},
+		fwe:    names,
+		llama:  newLlamaSignals(),
+		bodies: map[string]*fwesignals.Signals{},
+		spent:  map[string]map[int64]uint64{},
 	}
 }
 
 // store keeps the last good parsed signals body of a backend, replacing any
-// earlier one, together with the time the poll that produced it started. The
-// body is parsed once by the poll loop before it gets here, so every later
-// decision reads the parsed form instead of re-parsing under the balancer
-// lock. A body whose poll started at or before the backend's last drop is
-// refused (it may describe the process the drop gave up on); store reports
-// whether the body was kept. A kept body retires every pending request it can
-// no longer be wrong about.
-func (s *fweSignals) store(name string, parsed *fwesignals.Signals, pollStart time.Time) bool {
+// earlier one. The body is parsed once by the poll loop before it gets here,
+// so every later decision reads the parsed form instead of re-parsing under
+// the balancer lock.
+//
+// Storing a body also retires the spent pins it proves dead: a slot the new
+// body shows at an epoch other than the pinned one, or does not list at all,
+// can no longer be taken by the pin. A body from another instance retires
+// them all — the process restarted, and its slots are not the ones the pins
+// named.
+func (s *fweSignals) store(name string, parsed *fwesignals.Signals) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if fence, ok := s.fence[name]; ok && !pollStart.After(fence) {
-		return false
+	if old := s.bodies[name]; old != nil && old.Instance != parsed.Instance {
+		delete(s.spent, name)
+	} else {
+		for id, epoch := range s.spent[name] {
+			if !slotAtEpoch(parsed, id, epoch) {
+				delete(s.spent[name], id)
+			}
+		}
 	}
 	s.bodies[name] = parsed
-	s.pollStart[name] = pollStart
-	for lease, p := range s.pending[name] {
-		if p.settledBy(parsed, pollStart) {
-			delete(s.pending[name], lease)
-		}
-	}
-	return true
 }
 
-// settledBy reports whether a body polled at pollStart reflects the request:
-// its lease ended before the poll started, or it was granted a slot and the
-// body, polled after the grant, shows that slot busy or holding a chain other
-// than the one the grant read (a busy slot publishes no chain).
-func (p *pendingRoute) settledBy(body *fwesignals.Signals, pollStart time.Time) bool {
-	if !p.released.IsZero() && pollStart.After(p.released) {
-		return true
-	}
-	id, ok := p.slot.ID()
-	if !ok || !pollStart.After(p.at) {
-		return false
-	}
-	hashes, found := slotHashes(body, id)
-	return found && !slices.Equal(hashes, p.hashes)
-}
-
-// slotHashes returns the chain of the body's slot with the given id; found is
-// false when the body has no such slot.
-func slotHashes(body *fwesignals.Signals, id int64) (hashes []string, found bool) {
-	if body == nil {
-		return nil, false
-	}
-	for _, slot := range body.Slots {
+// slotAtEpoch reports whether the body lists slot id at exactly the given
+// epoch. A slot shown without an epoch, or gone, retires the pin: only a
+// body that still shows the slot at the pinned epoch leaves the pin's fate
+// open.
+func slotAtEpoch(body *fwesignals.Signals, id int64, epoch uint64) bool {
+	for i := range body.Slots {
+		slot := &body.Slots[i]
 		if slot.HasID && slot.ID == id {
-			return slot.Hashes, true
+			return slot.HasEpoch && slot.Epoch == epoch
 		}
 	}
-	return nil, false
+	return false
 }
 
-// drop forgets a backend's body and fences the polls in flight at at. A
-// backend that stops answering, flaps health, or failed a request earns no
-// credit rather than credit from a stale snapshot: the contract's cache state
-// changes as slots turn over, an old body can promise a prefix the engine no
-// longer holds, and a restarted process holds nothing at all. Pending
-// requests that are still running stay pending (the engine may still admit
-// them); ones whose lease has already ended are settled by the fence itself,
-// because every body stored from now on was polled after their release.
-func (s *fweSignals) drop(name string, at time.Time) {
+// drop forgets a backend's body and its spent pins. A backend that stops
+// answering, flaps health, or failed a request earns no credit rather than
+// credit from a stale snapshot: the contract's cache state changes as slots
+// turn over, an old body can promise a prefix the engine no longer holds,
+// and a restarted process holds nothing at all.
+func (s *fweSignals) drop(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.bodies, name)
-	delete(s.pollStart, name)
-	if prev, ok := s.fence[name]; !ok || at.After(prev) {
-		s.fence[name] = at
-	}
-	for lease, p := range s.pending[name] {
-		if !p.released.IsZero() {
-			delete(s.pending[name], lease)
-		}
-	}
+	delete(s.spent, name)
 }
 
-// routed records that the request with lease id lease was sent to backend at
-// at, granted the credit of slot (no slot when it earned none). Backends
-// without the contract are ignored.
-func (s *fweSignals) routed(name string, lease uint64, slot SlotRef, at time.Time) {
-	if !s.fwe[name] {
-		return
-	}
+// spend records the pin of a granted request: from now until a body proves
+// otherwise, the slot may be taken by the request and earns nothing.
+func (s *fweSignals) spend(name string, p fwesignals.Pin) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := &pendingRoute{at: at, slot: slot}
-	if id, ok := slot.ID(); ok {
-		hashes, _ := slotHashes(s.bodies[name], id)
-		p.hashes = slices.Clone(hashes)
+	if s.spent[name] == nil {
+		s.spent[name] = map[int64]uint64{}
 	}
-	if s.pending[name] == nil {
-		s.pending[name] = map[uint64]*pendingRoute{}
-	}
-	s.pending[name][lease] = p
+	s.spent[name][p.ID] = p.Epoch
 }
 
-// released records that the lease of a routed request ended at at.
-func (s *fweSignals) released(name string, lease uint64, at time.Time) {
-	if !s.fwe[name] {
-		return
-	}
+// unspend gives a pin back, but only the exact one: a pin whose epoch is not
+// the one recorded is already stale, and the recorded entry stays.
+func (s *fweSignals) unspend(name string, p fwesignals.Pin) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if p := s.pending[name][lease]; p != nil {
-		p.released = at
+	if epoch, ok := s.spent[name][p.ID]; ok && epoch == p.Epoch {
+		delete(s.spent[name], p.ID)
 	}
 }
 
-// Signals builds one entry per view. An fwe backend's credit comes only from
-// its signals body: the affinity estimate is not mixed in, because the body is
-// the engine's own account of what it will reuse, and a request without a
-// chain (or a backend without a fresh body) reads as zero credit there. The
-// rates are the engine's measurements for the bucket at the view's current
-// load; a load past the measured buckets uses the last measured bucket. A
-// backend with a pending request that earned no credit gives no credit at
-// all, and a slot with a pending grant gives none; MatchedSlot then reports
-// no slot.
+// Signals builds one entry per view. An fwe backend with a usable body speaks
+// only from that body: the credit and the pin come from the engine's own
+// account of its slots — a request without a chain earns no credit and is
+// pinned to the fallback choice — and the rates are the engine's measurements
+// for the bucket at the view's current load, a load past the measured buckets
+// using the last measured bucket. Nothing the router estimates is mixed in.
+// The pins the router has spent are removed from the choice as the spent set
+// says. A backend whose body is missing or unusable keeps the entry the
+// llama-server estimator built (affinity estimate and the router's own
+// measured rates), with no pin.
 func (s *fweSignals) Signals(views []View, r Request) map[string]BackendSignals {
 	out := s.llama.Signals(views, r)
 	s.mu.Lock()
@@ -209,38 +155,34 @@ func (s *fweSignals) Signals(views []View, r Request) map[string]BackendSignals 
 		if !s.fwe[v.Name] {
 			continue
 		}
-		sig := BackendSignals{BusySlots: v.BusySlots, FreeSlots: len(v.Free)}
-		if body := s.bodies[v.Name]; body != nil {
-			tokens, id := fwesignals.Credit(body, r.Chain)
-			if id >= 0 && s.creditable(v.Name, id) {
-				sig.CachedPrefix, sig.MatchedSlot = tokens, SlotAt(id)
-			}
-			sig.PrefillTokS, sig.DecodeTokS = fwesignals.Rates(body, v.BusySlots)
+		body := s.bodies[v.Name]
+		if body == nil || !body.Usable() {
+			continue
 		}
-		out[v.Name] = sig
+		name := v.Name
+		spentFn := func(id int64, epoch uint64) bool {
+			epoch2, ok := s.spent[name][id]
+			return ok && epoch2 == epoch
+		}
+		sig := BackendSignals{BusySlots: v.BusySlots, FreeSlots: len(v.Free)}
+		if !r.Unpinned[name] {
+			if tokens, pin, ok := fwesignals.Credit(body, r.Chain, spentFn); ok {
+				sig.CachedPrefix, sig.Pin, sig.Pinned = tokens, pin, true
+			} else if pin, ok := fwesignals.PinFor(body, spentFn); ok {
+				sig.Pin, sig.Pinned = pin, true
+			}
+		}
+		sig.PrefillTokS, sig.DecodeTokS = fwesignals.Rates(body, v.BusySlots)
+		out[name] = sig
 	}
 	return out
 }
 
-// creditable reports whether slot id of a backend may earn credit given the
-// requests pending there: none may while a request without credit is
-// pending, and a granted slot may not while its grant is pending.
-func (s *fweSignals) creditable(name string, id int64) bool {
-	for _, p := range s.pending[name] {
-		granted, ok := p.slot.ID()
-		if !ok || granted == id {
-			return false
-		}
-	}
-	return true
-}
-
-// Record folds a finished request's observed rates into the non-fwe backends'
-// history. fwe backends publish their rates in the signals body; folding the
-// router's own samples in would count the same requests twice.
+// Record folds a finished request's observed rates into every backend's
+// history, fwe backends included: while a backend's body is usable its
+// Signals entry reads only the body's rates, and when it is not (no body
+// yet, a failing poll), the router's own measurements keep an estimate
+// alive.
 func (s *fweSignals) Record(backend string, samp Sample) {
-	if s.fwe[backend] {
-		return
-	}
 	s.llama.Record(backend, samp)
 }

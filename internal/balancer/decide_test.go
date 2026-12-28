@@ -2,7 +2,11 @@
 
 package balancer
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/xerootg/llm-router/internal/fwesignals"
+)
 
 const (
 	k200 = 200_000
@@ -282,10 +286,10 @@ func TestDecideScored(t *testing.T) {
 	}
 }
 
-// Every route names the chosen backend's matched slot, whichever rule chose
-// it, so the balancer records what the request takes; a decision that is not
-// a route, or a backend with no matched slot, names no slot.
-func TestDecideEveryRouteCarriesMatchedSlot(t *testing.T) {
+// Every route carries the chosen backend's pin, pinned flag and credit,
+// whichever rule chose it, so the grant spends what the decision counted on;
+// a decision that is not a route, or a backend with no pin, carries none.
+func TestDecideEveryRouteCarriesPin(t *testing.T) {
 	sc := &ScorerWeights{Queue: 1, Latency: 1}
 	open := func(name string) View {
 		return View{Name: name, Healthy: true, Free: slots(4, m1), Reserve: 1, MaxCtx: m1}
@@ -295,8 +299,9 @@ func TestDecideEveryRouteCarriesMatchedSlot(t *testing.T) {
 		v.BusySlots, v.MaxBusySlots = 1, 1
 		return v
 	}
+	pin := fwesignals.Pin{Instance: testInstance, ID: 3, Epoch: 7}
 	sig := map[string]BackendSignals{
-		"first":  {CachedPrefix: 500, MatchedSlot: SlotAt(3), FreeSlots: 3, BusySlots: 1},
+		"first":  {CachedPrefix: 500, Pin: pin, Pinned: true, FreeSlots: 3, BusySlots: 1},
 		"second": {FreeSlots: 3, BusySlots: 1},
 	}
 	tests := []struct {
@@ -304,19 +309,20 @@ func TestDecideEveryRouteCarriesMatchedSlot(t *testing.T) {
 		views  []View
 		req    Request
 		reason string
-		slot   SlotRef
+		pinned bool
+		credit int
 	}{
 		{
 			name:   "priority",
 			views:  []View{open("first"), open("second")},
 			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
-			reason: ReasonPriority, slot: SlotAt(3),
+			reason: ReasonPriority, pinned: true, credit: 500,
 		},
 		{
 			name:   "scored",
 			views:  []View{open("first"), open("second")},
 			req:    Request{PromptTokens: 1000, NeedTokens: 2000},
-			reason: ReasonScored, slot: SlotAt(3),
+			reason: ReasonScored, pinned: true, credit: 500,
 		},
 		{
 			// Nothing fits a new conversation; the affinity rule outside the
@@ -324,28 +330,31 @@ func TestDecideEveryRouteCarriesMatchedSlot(t *testing.T) {
 			name:   "affinity outside the scored path",
 			views:  []View{capped("first"), capped("second")},
 			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Affinity: "first"},
-			reason: ReasonAffinity, slot: SlotAt(3),
+			reason: ReasonAffinity, pinned: true, credit: 500,
 		},
 		{
-			name:   "backend without a matched slot",
+			name:   "backend without a pin",
 			views:  []View{open("second"), open("first")},
 			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
-			reason: ReasonPriority, slot: SlotRef{},
+			reason: ReasonPriority,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := Policy{RejectSlack: 1.25, AllowDowngrade: true, Scorers: sc, AffinityMargin: 0.05}
 			d := Decide(tc.views, tc.req, p, sig)
-			if d.Action != Route || d.Reason != tc.reason || d.Slot != tc.slot {
-				t.Fatalf("got %v %q slot %v, want route %q slot %v", d.Action, d.Reason, d.Slot, tc.reason, tc.slot)
+			if d.Action != Route || d.Reason != tc.reason || d.Pinned != tc.pinned || d.Credit != tc.credit {
+				t.Fatalf("got %v %q pinned %v credit %d, want route %q pinned %v credit %d", d.Action, d.Reason, d.Pinned, d.Credit, tc.reason, tc.pinned, tc.credit)
+			}
+			if tc.pinned && d.Pin != pin {
+				t.Fatalf("pin %v, want %v", d.Pin, pin)
 			}
 		})
 	}
 	queued := Decide([]View{capped("first"), capped("second")}, Request{PromptTokens: 1000, NeedTokens: 2000},
 		Policy{RejectSlack: 1.25, Scorers: sc}, sig)
-	if queued.Action != Queue || queued.Slot != (SlotRef{}) {
-		t.Fatalf("queued decision = %v slot %v, want queue on no slot", queued.Action, queued.Slot)
+	if queued.Action != Queue || queued.Pinned {
+		t.Fatalf("queued decision = %v pinned %v, want queue on no pin", queued.Action, queued.Pinned)
 	}
 }
 
