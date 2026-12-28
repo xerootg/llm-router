@@ -292,3 +292,41 @@ func TestPlacementExpectedOutputTokens(t *testing.T) {
 		t.Error("a negative expected_output_tokens parsed, want an error")
 	}
 }
+
+func TestBackendSeedRates(t *testing.T) {
+	raw := `
+placement: {scorers: {latency: 2, queue: 1}}
+backends:
+  - name: fast
+    url: http://a.example
+    seed_prefill_tok_per_s: 935
+    seed_decode_tok_per_s: 62
+  - name: slow
+    url: http://b.example
+`
+	c, err := Parse([]byte(raw), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backends[0].SeedPrefillTokS != 935 || c.Backends[0].SeedDecodeTokS != 62 {
+		t.Fatalf("fast seed rates = (%v, %v), want (935, 62)", c.Backends[0].SeedPrefillTokS, c.Backends[0].SeedDecodeTokS)
+	}
+	if c.Backends[1].SeedPrefillTokS != 0 || c.Backends[1].SeedDecodeTokS != 0 {
+		t.Fatalf("default seed rates = (%v, %v), want (0, 0)", c.Backends[1].SeedPrefillTokS, c.Backends[1].SeedDecodeTokS)
+	}
+
+	for _, bad := range []string{
+		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: -1}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: -0.1}]",
+		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: .nan}]",
+		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: .inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: -.inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: .nan}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: .inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: -.inf}]",
+	} {
+		if _, err := Parse([]byte(bad), env(nil), os.ReadFile); err == nil {
+			t.Errorf("%q parsed, want an error", bad)
+		}
+	}
+}

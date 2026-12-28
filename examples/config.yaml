@@ -76,15 +76,20 @@ long_prompt:
 #   latency     — predicted seconds to a finished answer of the expected
 #     length, from the prefill and decode rates the router has observed at
 #     that backend (engine-measured on a backend with signals: fwe, otherwise
-#     the router's own timings). Each backend prefills only what its own
-#     cache does not hold, so latency already counts the cache: prefix_cache
-#     and latency cannot both be weighted (the router refuses to start).
+#     streamed timings with prompt_n >= 1024 — or uncredited >= 1024-token
+#     post-queue TTFT on backends without seed_prefill_tok_per_s — recorded
+#     when each stream ends, seeded optionally when scorers are enabled by
+#     each backend's seed_prefill_tok_per_s and seed_decode_tok_per_s). Each
+#     backend prefills only what its own cache does not hold, so latency
+#     already counts the cache: prefix_cache and latency cannot both be
+#     weighted (the router refuses to start).
 #
-# The weights below use latency for the cache and queue for load. queue
-# weighs more than latency so that a backend with no measured rates yet (its
-# latency score is 0 until it is measured) can still win its first requests:
-# one extra free slot is not enough for that, a mostly idle backend against
-# mostly busy measured ones is.
+# When backends carry seed_prefill_tok_per_s / seed_decode_tok_per_s (or
+# signals: fwe) and differ strongly in speed, weight latency above queue (for
+# example latency: 2, queue: 1) so a large uncached prompt still lands on a
+# fast prefill backend while it has a free slot. Weight queue above latency
+# (queue: 2, latency: 1) only when backends start unseeded so an idle
+# unmeasured backend can earn its first sample against busy measured ones.
 #
 # expected_output_tokens seeds the answer length latency predicts with
 # (default 512): the router then follows the length of the answers it
@@ -94,8 +99,8 @@ long_prompt:
 # (or estimate.default_max_tokens) caps it.
 # placement:
 #   scorers:
-#     queue: 2
-#     latency: 1
+#     latency: 2
+#     queue: 1
 #   affinity_margin: 0.05
 #   expected_output_tokens: 512
 #   # signals_salt_env: FWE_SIGNALS_SALT  # example: env var with the fleet-wide
@@ -140,6 +145,8 @@ backends:
     # max_busy_slots: 2        # optional: no new conversation here once 2 slots are busy (a prompt being
                              # read or an answer being generated); the next backend with room gets it, else
                              # the request waits. A conversation already here continues here. Default 0: off.
+    # seed_prefill_tok_per_s: 900  # optional initial EWMA sample (clamped to 0.1..100000) for the
+    # seed_decode_tok_per_s: 60    # latency scorer when placement.scorers is set (both needed to score)
     health:
       path: /health
       interval: 10s

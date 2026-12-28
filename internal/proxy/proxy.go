@@ -531,21 +531,34 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	buf := make([]byte, 32<<10)
 	var n int64
 	var ttftDone bool
-	// A successful event stream is measured for its decode speed: the time
-	// from its first data event to its last, and the events in between.
+	var firstByteTTFT time.Duration
+	// A successful event stream is measured for its prefill and decode
+	// speeds: engine-reported timings on the final chunk when present,
+	// otherwise uncached prompt tokens over post-queue TTFT and SSE event
+	// span. Non-streamed responses arrive whole (first byte includes the
+	// entire decode phase) and never feed prefill throughput.
 	var events sseEvents
 	var answer answerTokens
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
+	defer func() {
+		if !streamed {
+			return
+		}
+		if rate, ok := answer.prefillRate(); ok {
+			lease.RecordRates(rate, 0)
+		} else if ttftDone && !answer.smallUncachedPrompt() {
+			lease.RecordTiming(firstByteTTFT, 0)
+		}
+	}()
 	for {
 		k, rerr := resp.Body.Read(buf)
 		if k > 0 {
 			if !ttftDone && resp.StatusCode < 400 {
 				ttftDone = true
-				ttft := time.Since(start)
-				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
-				lease.RecordTiming(ttft, 0)
-				rl.add("ttft_ms", ttft.Milliseconds())
+				firstByteTTFT = time.Since(start)
+				p.mTtft.Observe(firstByteTTFT.Seconds(), lease.Backend)
+				rl.add("ttft_ms", firstByteTTFT.Milliseconds())
 			}
 			if streamed {
 				answer.feed(buf[:k])
@@ -586,9 +599,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 						p.log.Warn("credited cache reuse did not pay out", "id", id, "backend", lease.Backend, "slot", lease.Pin.ID, "credit", lease.Credit, "cache_n", reused)
 					}
 				}
-				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
+				if tokPerSec, ok := answer.decodeRate(); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
-					lease.RecordTiming(0, tokPerSec)
+					lease.RecordRates(0, tokPerSec)
+					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
+				} else if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
+					p.mDecode.Observe(tokPerSec, lease.Backend)
+					lease.RecordRates(0, tokPerSec)
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				}
 			}
