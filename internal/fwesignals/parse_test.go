@@ -222,6 +222,15 @@ func TestParseAbsentFields(t *testing.T) {
 			t.Errorf("epoch %s read as %d, want no epoch", name, s.Slots[0].Epoch)
 		}
 	}
+	// A negative id is not an id a grant could be recorded against: it
+	// reads as no id, the way a negative epoch reads as none.
+	s, err := Parse([]byte(strings.Replace(good, `"id":0`, `"id":-1`, 1)))
+	if err != nil {
+		t.Fatalf("negative id: parse: %v", err)
+	}
+	if s.Slots[0].HasID {
+		t.Errorf("negative id read as %d, want no id", s.Slots[0].ID)
+	}
 }
 
 // The numbers Parse reads survive a JSON round trip exactly: the body is

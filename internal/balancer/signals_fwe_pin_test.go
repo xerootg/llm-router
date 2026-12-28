@@ -102,7 +102,7 @@ func TestFanOutPinsDistinctSlots(t *testing.T) {
 	}
 	var got []placed
 	for range 4 {
-		l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chainA})
+		l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chainA, Pinnable: true})
 		got = append(got, placed{l.Credit, l.Pin, l.Pinned})
 	}
 	want := []placed{
@@ -120,7 +120,7 @@ func TestFanOutPinsDistinctSlots(t *testing.T) {
 	// The fifth identical follow-up finds every idle slot spent: no credit,
 	// no pin, and the request still routes (the backend has room for it).
 	b.mu.Lock()
-	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chainA}, *now)
+	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chainA, Pinnable: true}, *now)
 	b.mu.Unlock()
 	if d.Action != Route {
 		t.Fatalf("fifth follow-up action = %v, want route", d.Action)
@@ -171,7 +171,7 @@ func TestNotAdmittedUnspends(t *testing.T) {
 	chat, chain := conversation(t, "conversation A")
 	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 1, epoch: 4, chat: chat, cached: 62}))
 
-	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true})
 	if !l.Pinned || l.Pin.ID != 1 || l.Pin.Epoch != 4 {
 		t.Fatalf("lease pin = %v pinned %v, want slot 1 at epoch 4", l.Pin, l.Pinned)
 	}
@@ -179,11 +179,65 @@ func TestNotAdmittedUnspends(t *testing.T) {
 	l.Release(false)
 
 	// The pin is back: the next request takes the same slot again.
-	l2 := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	l2 := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true})
 	if !l2.Pinned || l2.Pin.ID != 1 || l2.Pin.Epoch != 4 || l2.Credit != 62 {
 		t.Errorf("second lease = credit %d pin %v pinned %v, want 62 on slot 1 at epoch 4", l2.Credit, l2.Pin, l2.Pinned)
 	}
 	l2.Release(false)
+}
+
+// Giving a pin back takes back exactly the pin that was given: an unspend
+// naming an older epoch than the one spent leaves the newer entry alone, so
+// a release that arrives out of order cannot free a slot whose newer pin may
+// still be taking effect.
+func TestUnspendKeepsNewerEpoch(t *testing.T) {
+	b, _ := newTestBalancer(t, fweOnlyYAML)
+	chat, _ := conversation(t, "conversation A")
+	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 1, epoch: 5, chat: chat, cached: 62}))
+
+	b.fwe.spend("fweone", fwesignals.Pin{Instance: testInstance, ID: 1, Epoch: 5})
+	// A release that names the slot at its earlier epoch frees nothing.
+	b.fwe.unspend("fweone", fwesignals.Pin{Instance: testInstance, ID: 1, Epoch: 4})
+	b.mu.Lock()
+	epoch, ok := b.fwe.spent["fweone"][1]
+	b.mu.Unlock()
+	if !ok || epoch != 5 {
+		t.Errorf("spent entry after an older-epoch unspend = present %v epoch %d, want epoch 5 kept", ok, epoch)
+	}
+
+	// The exact pin still comes back.
+	b.fwe.unspend("fweone", fwesignals.Pin{Instance: testInstance, ID: 1, Epoch: 5})
+	b.mu.Lock()
+	_, ok = b.fwe.spent["fweone"][1]
+	b.mu.Unlock()
+	if ok {
+		t.Error("the exact pin did not come back")
+	}
+}
+
+// Dropping a backend forgets its spent pins with its body: when the backend
+// is stored again, a slot at the very epoch a dropped pin named can be
+// pinned again, the way a process that stopped answering holds nothing the
+// old pins named.
+func TestDropClearsSpent(t *testing.T) {
+	b, _ := newTestBalancer(t, fweOnlyYAML)
+	chat, chain := conversation(t, "conversation A")
+	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 1, epoch: 4, chat: chat, cached: 62}))
+	b.fwe.spend("fweone", fwesignals.Pin{Instance: testInstance, ID: 1, Epoch: 4})
+
+	// While the pin is spent, the slot earns nothing.
+	if _, _, pinned := pinNow(t, b, chain); pinned {
+		t.Fatal("a spent slot was pinned")
+	}
+
+	// The backend stops answering; the drop forgets the body and the pins.
+	b.fwe.drop("fweone")
+
+	// It answers again with the same picture: the slot is pinnable again.
+	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 1, epoch: 4, chat: chat, cached: 62}))
+	if tokens, pin, pinned := pinNow(t, b, chain); !pinned || tokens != 62 || pin.ID != 1 || pin.Epoch != 4 {
+		t.Errorf("after drop and re-store: credit %d pin %v pinned %v, want 62 on slot 1 at epoch 4", tokens, pin, pinned)
+	}
 }
 
 // A body from a schema version before pinning is not acted on: no decision
@@ -214,7 +268,7 @@ backends:
 	// applies to it and to nothing else.
 	b.aff.put("conv-1", "fweone", 137, *now)
 	b.mu.Lock()
-	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, ConversationKey: "conv-1"}, *now)
+	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true, ConversationKey: "conv-1"}, *now)
 	sig := b.signals.Signals(b.views(*now), Request{Chain: chain, Affinity: "fweone", CachedTokens: 137})
 	b.mu.Unlock()
 	if d.Action != Route || d.Backend != "fweone" {
@@ -242,12 +296,31 @@ func TestUnpinnedAskSkipsBackend(t *testing.T) {
 	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 0, epoch: 4, chat: chat, cached: 500}))
 
 	b.mu.Lock()
-	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Unpinned: map[string]bool{"fweone": true}}, b.now())
+	d := b.decideLocked(Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true, Unpinned: map[string]bool{"fweone": true}}, b.now())
 	b.mu.Unlock()
 	if d.Action != Route {
 		t.Fatalf("action = %v, want route", d.Action)
 	}
 	if d.Pinned || d.Credit != 0 {
 		t.Errorf("unpinned ask = credit %d pinned %v, want credit 0 unpinned", d.Credit, d.Pinned)
+	}
+}
+
+// A request on an endpoint the contract defines no fwe_slot for (embeddings,
+// rerank) still scores from the engine's rates, but earns no credit, spends
+// no pin and is sent no fwe_slot: a stream of such requests cannot pin the
+// backend's slots shut.
+func TestNotPinnableAskKeepsRatesEarnsNothing(t *testing.T) {
+	b, _ := newTestBalancer(t, fweOnlyYAML)
+	chat, chain := conversation(t, "conversation A")
+	storeFwe(t, b, "fweone", engineBody(t, engineSlot{id: 0, epoch: 4, chat: chat, cached: 500}))
+
+	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain})
+	got := sig["fweone"]
+	if got.CachedPrefix != 0 || got.Pinned {
+		t.Errorf("not-pinnable request = credit %d pinned %v, want credit 0 unpinned", got.CachedPrefix, got.Pinned)
+	}
+	if got.PrefillTokS == 0 {
+		t.Error("not-pinnable request lost the engine's rates")
 	}
 }

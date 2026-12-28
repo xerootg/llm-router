@@ -100,6 +100,11 @@ type Request struct {
 	// request has no chain. Only the fwe signal source reads it, to match the
 	// prefixes the backends report; nil earns no fwe cache credit.
 	Chain []string
+	// Pinnable says the request is on an endpoint the contract defines
+	// fwe_slot for (chat and text completions). False, an fwe backend is
+	// still scored from its engine rates but earns no cache credit, spends
+	// no pin and is sent no fwe_slot.
+	Pinnable bool
 	// Unpinned lists backends that get no fwe credit and no pin in this
 	// decision: the router has given up pinning them for this request (their
 	// slots kept conflicting with a pin it sent). The backends' rates still

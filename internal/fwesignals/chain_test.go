@@ -134,6 +134,50 @@ func TestThinkingControls(t *testing.T) {
 	}
 }
 
+// add_generation_prompt is read from the body's raw text: absent, null and
+// true seed the generated turn alike, false seeds a different one, and any
+// other value leaves no chain at all. A repeated add_generation_prompt, or
+// a repeated fwe_slot (the router's own member), is ambiguous raw text and
+// leaves no chain either.
+func TestChainGenerationPromptAndReservedMember(t *testing.T) {
+	base := `{"messages":[{"role":"user","content":"hi"}]`
+	kw := func(v string) string { return base + "," + v + "}" }
+	same := func(a, b []string) bool {
+		return strings.Join(a, ",") == strings.Join(b, ",")
+	}
+
+	plain := Chain([]byte(base+"}"), "")
+	if plain == nil {
+		t.Fatal("no chain for the plain body")
+	}
+	if got := Chain([]byte(kw(`"add_generation_prompt":null`)), ""); got == nil || !same(got, plain) {
+		t.Error("null add_generation_prompt must count as absent")
+	}
+	if got := Chain([]byte(kw(`"add_generation_prompt":true`)), ""); got == nil || !same(got, plain) {
+		t.Error("true add_generation_prompt must seed like absent")
+	}
+	off := Chain([]byte(kw(`"add_generation_prompt":false`)), "")
+	if off == nil {
+		t.Fatal("false add_generation_prompt must leave a chain")
+	}
+	if same(off, plain) {
+		t.Error("false add_generation_prompt must seed differently from absent or true")
+	}
+	for _, v := range []string{`"add_generation_prompt":"yes"`, `"add_generation_prompt":1`} {
+		if chain := Chain([]byte(kw(v)), ""); chain != nil {
+			t.Errorf("%s must leave no chain", v)
+		}
+	}
+	for _, body := range []string{
+		`{"messages":[{"role":"user","content":"hi"}],"add_generation_prompt":true,"add_generation_prompt":false}`,
+		`{"fwe_slot":{"id":0},"fwe_slot":{"id":1},"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		if chain := Chain([]byte(body), ""); chain != nil {
+			t.Errorf("duplicate member must leave no chain: %s", body)
+		}
+	}
+}
+
 // §Numbers: a request whose messages or tools carry a non-canonical number
 // literal has no chain; the same literal in canonical spelling does, and
 // number literals outside messages and tools do not matter.

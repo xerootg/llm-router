@@ -79,15 +79,15 @@ func (s *Signals) Usable() bool {
 // Slot is one engine slot of a parsed body.
 type Slot struct {
 	// ID is the slot's conversation index, stable while the server runs.
-	// HasID is false when the field is absent, null or not an integer; a
-	// slot without an id earns nothing, because a grant could not be
-	// recorded against it.
+	// A non-number (including null) or a non-integer number is a parse
+	// error. HasID is false when the field is absent or negative; a slot
+	// without an id earns nothing, because a grant could not be recorded
+	// against it.
 	ID    int64
 	HasID bool
-	// CachedTokens is the token count the slot reports as resident.
-	// HasCached is false when the field is absent, null or not an integer;
-	// a negative count is not a count, and Credit's maximum with zero keeps
-	// it out.
+	// CachedTokens is the token count the slot reports as resident. A
+	// non-number other than null, or a non-integer number, is a parse
+	// error. HasCached is false when the field is absent or null.
 	CachedTokens int
 	HasCached    bool
 	// Reuse is the slot's reuse claim ("" when absent or null).
@@ -99,10 +99,12 @@ type Slot struct {
 	// a request would find.
 	State string
 	// Epoch is the server-wide admission number of the request the slot
-	// last admitted. HasEpoch is false when the field is absent or not a
-	// non-negative integer literal; a slot without an epoch is one no pin
-	// can name, because the engine refuses a pin whose epoch it cannot
-	// compare.
+	// last admitted. A non-number (including null) is a parse error.
+	// HasEpoch is false when the field is absent, or not an integer the
+	// decoder takes (an Int64 of at least 0: negative, fractional, or
+	// beyond int64 all leave HasEpoch false); a slot without an epoch is
+	// one no pin can name, because the engine refuses a pin whose epoch
+	// it cannot compare.
 	Epoch    uint64
 	HasEpoch bool
 }
@@ -254,7 +256,9 @@ func decodeSlot(dec *json.Decoder, slot *Slot) error {
 			if err != nil {
 				return fmt.Errorf("slot id: %s is not an integer", n.String())
 			}
-			slot.ID, slot.HasID = id, true
+			if id >= 0 {
+				slot.ID, slot.HasID = id, true
+			}
 		case "cached_tokens":
 			n, ok, err := numberOrNil(dec)
 			if err != nil {

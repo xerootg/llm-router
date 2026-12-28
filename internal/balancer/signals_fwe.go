@@ -165,7 +165,11 @@ func (s *fweSignals) Signals(views []View, r Request) map[string]BackendSignals 
 			return ok && epoch2 == epoch
 		}
 		sig := BackendSignals{BusySlots: v.BusySlots, FreeSlots: len(v.Free)}
-		if !r.Unpinned[name] {
+		// Credit and pins ride only on the endpoints the contract defines
+		// fwe_slot for: any other slot path (embeddings, rerank) still
+		// scores from the engine's rates, but earns no credit and spends no
+		// slot, so a stream of them cannot pin the backend's slots shut.
+		if r.Pinnable && !r.Unpinned[name] {
 			if tokens, pin, ok := fwesignals.Credit(body, r.Chain, spentFn); ok {
 				sig.CachedPrefix, sig.Pin, sig.Pinned = tokens, pin, true
 			} else if pin, ok := fwesignals.PinFor(body, spentFn); ok {

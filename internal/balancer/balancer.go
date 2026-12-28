@@ -41,6 +41,9 @@ type Ask struct {
 	// caller when an fwe signal source is in the fleet. It rides along so a
 	// queued request keeps the chain of the body it was admitted with.
 	Chain []string
+	// Pinnable says the request is on an endpoint the contract defines
+	// fwe_slot for. Set by the proxy path from the request's path.
+	Pinnable bool
 	// Unpinned lists backends that get no fwe credit and no pin in this
 	// request's decision (the router has stopped pinning them for it). Set
 	// by the proxy path when a backend kept refusing the request's pin.
@@ -576,6 +579,7 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 		Affinity:     be,
 		Exclude:      a.Exclude,
 		Chain:        a.Chain,
+		Pinnable:     a.Pinnable,
 		Unpinned:     a.Unpinned,
 		// The latency scorer caps this by the request's own output limit.
 		ExpectedOutputTokens: int(math.Round(b.answerTokens)),

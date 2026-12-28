@@ -75,7 +75,7 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 	// on latency alone).
 	b.signals.Record("plain", Sample{PrefillTokS: 900, DecodeTokS: 30})
 
-	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true})
 	if l.Backend != "fweone" {
 		t.Errorf("request with a matching chain went to %s, want fweone", l.Backend)
 	}
@@ -92,7 +92,7 @@ func TestFweSignalsRouteByCredit(t *testing.T) {
 
 	// A chain the slot does not hold earns nothing either.
 	other := fwesignals.Chain([]byte(`{"messages":[{"role":"user","content":"different"}]}`), "")
-	l = acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: other})
+	l = acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: other, Pinnable: true})
 	if l.Backend != "plain" {
 		t.Errorf("request with an unmatched chain went to %s, want plain", l.Backend)
 	}
@@ -286,7 +286,7 @@ backends:
 // right now, as (credit, pin, pinned).
 func pinNow(t *testing.T, b *Balancer, chain []string) (int, fwesignals.Pin, bool) {
 	t.Helper()
-	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain})
+	sig := b.signals.Signals(b.views(b.now()), Request{Chain: chain, Pinnable: true})
 	return sig["fweone"].CachedPrefix, sig["fweone"].Pin, sig["fweone"].Pinned
 }
 
@@ -306,7 +306,7 @@ func TestFweGrantSpendsPinUntilBodyProvesIt(t *testing.T) {
 	storeFwe(t, b, "fweone", fweSignalsBody(t, chat, 140))
 
 	// The conversation finishes a turn on the slot.
-	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain})
+	l := acquire(t, b, Ask{PromptTokens: 200, NeedTokens: 300, Chain: chain, Pinnable: true})
 	if l.Backend != "fweone" {
 		t.Fatalf("first follow-up went to %s, want fweone", l.Backend)
 	}

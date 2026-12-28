@@ -165,7 +165,11 @@ type pinRaceRecord struct {
 //	FWE_PIN_RACE_OUT=<this package>/testdata/pin-race.jsonl \
 //	  cargo +stable test -p fwe-cli --bin fwe pinned_credit_survives_a_request_the_engine_reads_first
 //
-// The result is byte-identical to the committed fixture.
+// Regenerating produces the same `signals`, request bodies, `credit` and
+// `pin` columns on every line. The outcome columns (`g_status`, `g_code`,
+// `g_reused`) of the `direct` race rows differ from run to run — the direct
+// variant races the engine's poller by design — and every run satisfies the
+// invariants this test checks.
 func TestEngineReorderRecords(t *testing.T) {
 	raw, err := os.ReadFile("testdata/pin-race.jsonl")
 	if err != nil {

@@ -118,7 +118,7 @@ func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.C
 		mUpstream:      reg.Counter("llm_router_upstream_errors_total", "Upstream failures by kind (connect, request, stream, idle_timeout).", "backend", "kind"),
 		mRetries:       reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
 		mSlotConflicts: reg.Counter("llm_router_fwe_slot_conflicts_total", "Slot conflicts: 409 answers that name a slot the pin wanted, by backend and the engine's error code.", "backend", "code"),
-		mOvercount:     reg.Counter("llm_router_fwe_credit_overcount_total", "Finished pinned requests the engine reused fewer prompt tokens for than the router credited. Any positive count means the router counted on a slot that did not pay out.", "backend"),
+		mOvercount:     reg.Counter("llm_router_fwe_credit_overcount_total", "Finished streamed pinned requests whose chunks report timings.cache_n below the prompt tokens the router credited (non-streamed answers are not parsed). Any positive count means the router counted on a slot that did not pay out.", "backend"),
 		mTtft: reg.Histogram("llm_router_ttft_seconds",
 			"Time from request arrival to the first response body byte, for responses that began with a successful status, by backend. llama-server sends no body before the first token (streams) or the whole answer (non-streaming), so this is the time to first token, queue wait included.", ttftBuckets, "backend"),
 		mDecode: reg.Histogram("llm_router_decode_tokens_per_second",
@@ -238,6 +238,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ask.PromptTokens = info.PromptTokens
 		ask.NeedTokens = info.PromptTokens + info.OutputTokens
 		ask.ConversationKey = info.ConversationKey
+		ask.Pinnable = isPinnablePath(r.URL.Path)
 		if p.chain {
 			// The chain hashes the body exactly as the client sent it, once
 			// per request; a queued request keeps the chain of the body it
@@ -496,26 +497,27 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	// dead pin twice. Any other 409 is relayed as the engine answered it,
 	// and proves the request was never admitted.
 	if lease.Pinned && resp.StatusCode == http.StatusConflict {
+		// A read error leaves conflict partial, so readSlotConflict says
+		// "no" and the body falls to the relay loop below, where a stream
+		// error surfaces to the client the way any broken answer does.
 		conflict, _ := io.ReadAll(io.LimitReader(resp.Body, maxConflictBody))
 		if code, ok := readSlotConflict(conflict); ok {
 			p.mSlotConflicts.Inc(lease.Backend, conflictCode(code))
 			rl.add("slot_conflict", code)
 			return 0, retrySlotConflict
 		}
-		lease.NotAdmitted()
 		resp.Body = struct {
 			io.Reader
 			io.Closer
 		}{io.MultiReader(bytes.NewReader(conflict), resp.Body), resp.Body}
 	}
 
-	// Refusals the engine sends before it would run the request prove the
-	// request was never admitted, so the pin is given back.
-	if lease.Pinned {
-		switch resp.StatusCode {
-		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable:
-			lease.NotAdmitted()
-		}
+	// Every 4xx (an ordinary 409 included) and every 503 the engine sends,
+	// it sends before it would run the request, so the request was never
+	// admitted and the pin is given back. After admission the engine fails
+	// only with a 500.
+	if lease.Pinned && ((resp.StatusCode >= 400 && resp.StatusCode < 500) || resp.StatusCode == http.StatusServiceUnavailable) {
+		lease.NotAdmitted()
 	}
 
 	p.setRelayHeaders(w.Header(), resp, lease, id)

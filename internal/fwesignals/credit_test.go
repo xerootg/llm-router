@@ -529,3 +529,34 @@ func TestPinForOrder(t *testing.T) {
 		t.Errorf("with every idle slot spent, there is no uncredited choice")
 	}
 }
+
+// Among slots that all hold a resident prefix, fewer cached tokens win
+// before a lower epoch does: evicting the smaller cache loses less, however
+// old the bigger one is.
+func TestPinForPrefersSmallerCacheOverOlderEpoch(t *testing.T) {
+	signals := `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[` +
+		`{"id":0,"epoch":3,"state":"idle","n_ctx":8,"cached_tokens":90,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[1]}},` +
+		`{"id":1,"epoch":9,"state":"idle","n_ctx":8,"cached_tokens":10,"reuse":"full_resident_prefix","prefix":{"hashes":["b2c3d4e5f60718a1"],"tokens":[1]}}]}`
+	parsed, err := Parse([]byte(signals))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	pin, ok := PinFor(parsed, func(int64, uint64) bool { return false })
+	if !ok || pin.ID != 1 || pin.Epoch != 9 {
+		t.Errorf("pin = %s, want the 10-token slot 1 at epoch 9 over the older 90-token slot 0", pin.JSON())
+	}
+}
+
+// Two slots whose whole chain matches the request and whose cached_tokens
+// tie: credit goes to the first in body order, so a body's own order breaks
+// the tie deterministically.
+func TestCreditTieTakesFirstInBodyOrder(t *testing.T) {
+	chain := []string{"a1b2c3d4e5f60718", "b2c3d4e5f60718a1"}
+	signals := `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[` +
+		`{"id":0,"epoch":1,"state":"idle","n_ctx":8,"cached_tokens":50,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718","b2c3d4e5f60718a1"],"tokens":[50,50]}},` +
+		`{"id":1,"epoch":1,"state":"idle","n_ctx":8,"cached_tokens":50,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718","b2c3d4e5f60718a1"],"tokens":[50,50]}}]}`
+	got, pin, ok := creditOf([]byte(signals), chain)
+	if !ok || got != 50 || pin.ID != 0 || pin.Epoch != 1 {
+		t.Errorf("credit = %d pin %s ok %v, want 50 on the first slot, id 0 epoch 1", got, pin.JSON(), ok)
+	}
+}

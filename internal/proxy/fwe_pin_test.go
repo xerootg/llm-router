@@ -3,6 +3,7 @@
 package proxy_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -35,18 +36,21 @@ const fweInstance = "a1b2c3d4e5f60718"
 type fakeFwe struct {
 	srv *httptest.Server
 
-	mu        sync.Mutex
-	epochs    map[int64]int
-	bodies    []string
-	prefix    []string
-	cacheN    int
-	refuse409 bool
+	mu           sync.Mutex
+	epochs       map[int64]int
+	bodies       []string
+	others       []string
+	prefix       []string
+	cacheN       int
+	refuse409    bool
+	failStatus   int
+	conflictCode string
 
 	frozen atomic.Value
 }
 
 func newFakeFwe(t *testing.T) *fakeFwe {
-	f := &fakeFwe{epochs: map[int64]int{0: 4, 1: 4, 2: 3, 3: 3}, cacheN: -1}
+	f := &fakeFwe{epochs: map[int64]int{0: 4, 1: 4, 2: 3, 3: 3}, cacheN: -1, conflictCode: "slot_epoch"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
@@ -78,6 +82,14 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 		_ = json.Unmarshal(raw, &body)
 
 		f.mu.Lock()
+		if f.failStatus != 0 {
+			// The engine refuses before it would run the request: the pin's
+			// slot stays where it is.
+			st := f.failStatus
+			f.mu.Unlock()
+			f.writeStatus(w, st, `{"error":{"type":"bad_request","code":"nope"}}`)
+			return
+		}
 		if body.FweSlot != nil {
 			if f.refuse409 {
 				f.mu.Unlock()
@@ -86,7 +98,7 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 			}
 			if got, ok := f.epochs[body.FweSlot.ID]; !ok || got != int(body.FweSlot.Epoch) {
 				f.mu.Unlock()
-				f.writeStatus(w, http.StatusConflict, `{"error":{"type":"slot_conflict","code":"slot_epoch"}}`)
+				f.writeStatus(w, http.StatusConflict, f.conflictBody())
 				return
 			}
 			// The request is admitted: the slot moves to the next epoch.
@@ -108,6 +120,15 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 		_, _ = fmt.Fprintf(w, "data: {\"timings\":{\"predicted_n\":16,\"cache_n\":%d}}\n\n", f.cacheNValue())
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	})
+	// The engine serves no embeddings endpoint: whatever arrives there is
+	// refused with a plain 404, the way an engine that only generates does.
+	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.others = append(f.others, string(raw))
+		f.mu.Unlock()
+		f.writeStatus(w, http.StatusNotFound, `{"error":{"type":"not_found","code":"path"}}`)
+	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -118,6 +139,13 @@ func (f *fakeFwe) writeStatus(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)
+}
+
+// conflictBody is the slot-conflict answer, with the code a test has set.
+func (f *fakeFwe) conflictBody() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return `{"error":{"type":"slot_conflict","code":"` + f.conflictCode + `"}}`
 }
 
 // cacheNValue reads the cache_n the final chunk reports.
@@ -173,6 +201,14 @@ func (f *fakeFwe) received() []string {
 	return append([]string(nil), f.bodies...)
 }
 
+// receivedOthers returns the raw bodies the engine has seen on its other
+// slot paths.
+func (f *fakeFwe) receivedOthers() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.others...)
+}
+
 // newFweRig runs one fwe backend behind the proxy, scorers on so the chain
 // is computed and credit can be granted.
 func newFweRig(t *testing.T, f *fakeFwe) *rig {
@@ -223,6 +259,18 @@ func newFweRig(t *testing.T, f *fakeFwe) *rig {
 // chatBody is the exact body chat sends for one user message.
 func chatBody(stream bool, content string) []byte {
 	return []byte(fmt.Sprintf(`{"model":"m","stream":%v,"max_tokens":16,"messages":[{"role":"user","content":%q}]}`, stream, content))
+}
+
+// postPath sends a raw body to any path on the proxy.
+func postPath(t *testing.T, url, key, path string, body []byte) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, url+path, bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }
 
 // publishChain puts the request's chain on slot 0 so the engine's signals
@@ -454,6 +502,23 @@ func TestOrdinary409Relayed(t *testing.T) {
 	if want := `{"error":{"type":"bad_request","code":"nope"}}`; string(raw) != want {
 		t.Errorf("body = %s, want %s", raw, want)
 	}
+
+	// An ordinary 409 was never admitted either: the pin comes back and the
+	// next request takes slot 0 at epoch 4 again.
+	f.mu.Lock()
+	f.refuse409 = false
+	f.mu.Unlock()
+	resp2 := chat(context.Background(), t, r.url, vipKey, false, content)
+	_, _ = io.Copy(io.Discard, resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up status = %d", resp2.StatusCode)
+	}
+	bodies := waitBodies(t, f, 2)
+	pin := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+	if !strings.Contains(bodies[1], `"fwe_slot":`+pin) {
+		t.Errorf("follow-up after ordinary 409 does not pin slot 0 epoch 4: %s", bodies[1])
+	}
 }
 
 // A pinned request the engine served for fewer prompt tokens than the router
@@ -481,5 +546,140 @@ func TestOvercountMetric(t *testing.T) {
 	})
 	if !strings.Contains(r.logs.String(), "credited cache reuse did not pay out") {
 		t.Error("overcount not logged")
+	}
+}
+
+// An endpoint the contract defines no fwe_slot for rides with no pin and
+// leaves none spent: the engine places it from its rates alone, answers it
+// however it does, and the next chat can still have every slot.
+func TestNotPinnablePathSendsNoPin(t *testing.T) {
+	f := newFakeFwe(t)
+	const content = "Name the moons of Mars."
+	publishChain(t, f, false, content)
+	r := newFweRig(t, f)
+
+	resp := postPath(t, r.url, vipKey, "/v1/embeddings", chatBody(false, content))
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, body %s, want 404", resp.StatusCode, raw)
+	}
+	eventually(t, func() bool { return len(f.receivedOthers()) == 1 })
+	if body := f.receivedOthers()[0]; strings.Contains(body, `"fwe_slot"`) {
+		t.Errorf("embeddings request carried a pin: %s", body)
+	}
+
+	// Nothing was spent: the next chat is still credited against slot 0.
+	resp2 := chat(context.Background(), t, r.url, vipKey, false, content)
+	defer func() { _ = resp2.Body.Close() }()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up status = %d", resp2.StatusCode)
+	}
+	bodies := waitBodies(t, f, 1)
+	pin := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+	if !strings.Contains(bodies[0], `"fwe_slot":`+pin) {
+		t.Errorf("follow-up does not pin slot 0 epoch 4: %s", bodies[0])
+	}
+}
+
+// A pinned request the engine refuses before it would run it — a 401, a 404,
+// a 503 — gives the pin back: the answer is relayed as it is, and the same
+// slot at the same epoch is granted again on the next request.
+func TestStatusRefusalGivesPinBack(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("%d", status), func(t *testing.T) {
+			f := newFakeFwe(t)
+			const content = "How deep is the ocean?"
+			publishChain(t, f, false, content)
+			r := newFweRig(t, f)
+			f.mu.Lock()
+			f.failStatus = status
+			f.mu.Unlock()
+
+			resp := chat(context.Background(), t, r.url, vipKey, false, content)
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != status {
+				t.Fatalf("status = %d, body %s, want %d", resp.StatusCode, raw, status)
+			}
+			bodies := waitBodies(t, f, 1)
+			pin := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+			if !strings.Contains(bodies[0], `"fwe_slot":`+pin) {
+				t.Errorf("refused request does not pin slot 0 epoch 4: %s", bodies[0])
+			}
+
+			f.mu.Lock()
+			f.failStatus = 0
+			f.mu.Unlock()
+			resp2 := chat(context.Background(), t, r.url, vipKey, false, content)
+			_, _ = io.Copy(io.Discard, resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusOK {
+				t.Fatalf("follow-up status = %d", resp2.StatusCode)
+			}
+			bodies = waitBodies(t, f, 2)
+			if !strings.Contains(bodies[1], `"fwe_slot":`+pin) {
+				t.Errorf("follow-up does not pin slot 0 epoch 4 again: %s", bodies[1])
+			}
+		})
+	}
+}
+
+// A slot conflict whose code the router does not know is still a slot
+// conflict: it counts under the other code, and under no other.
+func TestUnknownConflictCodeCounted(t *testing.T) {
+	f := newFakeFwe(t)
+	const content = "Who wrote the Odyssey?"
+	publishChain(t, f, false, content)
+	r := newFweRig(t, f)
+	// Slot 0 moves before the poll reports it, and the engine names the
+	// conflict with a code no version of the contract defines.
+	f.freeze()
+	f.advanceEpoch(0)
+	f.mu.Lock()
+	f.conflictCode = "surprise"
+	f.mu.Unlock()
+
+	resp := chat(context.Background(), t, r.url, vipKey, false, content)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	bodies := waitBodies(t, f, 2)
+	stale := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+	if !strings.Contains(bodies[0], `"fwe_slot":`+stale) {
+		t.Errorf("first request does not pin slot 0 epoch 4: %s", bodies[0])
+	}
+	text := renderMetrics(t, r.reg)
+	if n := sample(t, text, "llm_router_fwe_slot_conflicts_total", map[string]string{"backend": "b0", "code": "other"}); n != 1 {
+		t.Errorf("conflict metric under other = %g, want 1", n)
+	}
+	if strings.Contains(text, `code="slot_epoch"`) {
+		t.Error("the unknown code was also counted under slot_epoch")
+	}
+}
+
+// A pinned stream that reports exactly the cache reuse the router credited
+// is no overcount: the metric stays unrendered.
+func TestNoOvercountWhenCacheExact(t *testing.T) {
+	f := newFakeFwe(t)
+	const content = "Why is the sky blue?"
+	publishChain(t, f, true, content)
+	f.mu.Lock()
+	f.cacheN = 500
+	f.mu.Unlock()
+	r := newFweRig(t, f)
+
+	resp := chat(context.Background(), t, r.url, vipKey, true, content)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	_, _ = io.ReadAll(resp.Body)
+
+	if text := renderMetrics(t, r.reg); strings.Contains(text, "llm_router_fwe_credit_overcount_total{") {
+		t.Error("exact cache reuse counted as an overcount")
 	}
 }

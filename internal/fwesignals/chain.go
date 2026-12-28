@@ -47,7 +47,8 @@ func chainInputs(body []byte, salt string) (seedText string, elements []any, key
 		return "", nil, nil, false
 	}
 	if hasDuplicateTopLevelMember(body, "messages", "tools", "chat_template_kwargs",
-		"reasoning_effort", "enable_thinking", "preserve_thinking", "add_generation_prompt") {
+		"reasoning_effort", "enable_thinking", "preserve_thinking", "add_generation_prompt",
+		"fwe_slot") {
 		return "", nil, nil, false
 	}
 	if salt != "" {

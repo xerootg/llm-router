@@ -10,8 +10,19 @@ import (
 	"github.com/xerootg/llm-router/internal/fwesignals"
 )
 
-// maxSlotConflicts bounds the 409 retries one request makes against one backend before it is sent there unpinned with no credit: each retry costs a round trip, and repeated conflicts mean another client is taking those slots faster than the signals poll shows it.
+// maxSlotConflicts bounds the 409 retries one request makes against one
+// backend before it is sent there unpinned with no credit: each retry costs a
+// round trip, and repeated conflicts mean another client is taking those
+// slots faster than the signals poll shows it.
 const maxSlotConflicts = 2
+
+// isPinnablePath reports whether the request path is one of the endpoints
+// the scheduler-signals contract defines fwe_slot on. Other slot paths
+// (such as embeddings or rerank) are not part of §Slot pinning and must not
+// carry fwe_slot or spend a conversation slot's epoch.
+func isPinnablePath(path string) bool {
+	return path == "/v1/chat/completions" || path == "/v1/completions"
+}
 
 // jsonSpace is the whitespace JSON allows around syntax.
 func jsonSpace(b byte) bool {
