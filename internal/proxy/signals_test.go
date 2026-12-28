@@ -175,6 +175,17 @@ func TestStreamedTimingsFallbackAndDisconnectEndToEnd(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if !body.Stream {
+			if b0Mode.Load() == 5 {
+				// Non-streamed response truncated mid-body (rerr == io.ErrUnexpectedEOF after ttftDone):
+				// the defer's `if !streamed { return }` must block prefill recording!
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "4096")
+				_, _ = w.Write([]byte(`{"choices":[`))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))
 			return
@@ -303,6 +314,23 @@ backends:
 	}
 	if got := backendOf(t, chat(context.Background(), t, srvA.URL, userKey, true, "still unmeasured prefill")); got != "b1/scored" {
 		t.Fatalf("after prompt_n==1 stream, normal request went to %s, want b1/scored", got)
+	}
+
+	// Mode 5: non-streamed response truncated mid-body after first byte (upstream rerr != nil,
+	// panic(http.ErrAbortHandler)): `if !streamed { return }` in the defer must NOT record prefill!
+	b0Mode.Store(5)
+	brokenResp, brokenErr := http.DefaultClient.Do(func() *http.Request {
+		body := fmt.Sprintf(`{"model":"m","stream":false,"max_tokens":64,"messages":[{"role":"user","content":%q}]}`, bigPrompt)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srvA.URL+"/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+prioKey)
+		return req
+	}())
+	if brokenErr == nil {
+		_, _ = io.Copy(io.Discard, brokenResp.Body)
+		_ = brokenResp.Body.Close()
+	}
+	if got := backendOf(t, chat(context.Background(), t, srvA.URL, userKey, true, "after truncated non-stream")); got != "b1/scored" {
+		t.Fatalf("after truncated non-streamed response, normal request went to %s, want b1/scored", got)
 	}
 
 	// Mode 1: client disconnects after a prompt_n==1 chunk -> smallUncachedPrompt prevents fallback prefill learning!

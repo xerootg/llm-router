@@ -301,9 +301,12 @@ type Backend struct {
 	// unknown until it is observed; the latency scorer requires both rates to
 	// score a backend). Read only when placement.scorers is configured; each
 	// positive value counts as the initial EWMA sample (clamped to
-	// [0.1, 100000] and blended with later observations). On a backend with
-	// signals: fwe they seed only the fallback estimator used while no usable
-	// signals body is stored.
+	// [0.1, 100000] and blended with later observations). When
+	// seed_prefill_tok_per_s is set, only engine-reported timings
+	// (timings.prompt_n >= 1024) update prefill throughput — cache-blind
+	// wall-clock TTFT on streams without timings never overwrites the seed.
+	// On a backend with signals: fwe they seed only the fallback estimator
+	// used while no usable signals body is stored.
 	SeedPrefillTokS float64  `yaml:"seed_prefill_tok_per_s"`
 	SeedDecodeTokS  float64  `yaml:"seed_decode_tok_per_s"`
 	Health          Health   `yaml:"health"`

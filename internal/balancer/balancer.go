@@ -98,27 +98,34 @@ func (l *Lease) Release(served bool) {
 	l.once.Do(func() { l.b.release(l, served) })
 }
 
-// MinPrefillTokens is the smallest uncached prompt (in tokens) from which the
-// router learns a prefill throughput sample. Smaller prompts (including
-// llama-server's prompt_n = 1 re-evaluation on a full KV cache hit, and short
-// chat continuations) run at single-token speed or are dominated by fixed
-// tokenization and round-trip overhead rather than batched prefill throughput.
+// MinPrefillTokens is the smallest prompt size from which the router learns a
+// prefill throughput sample: compared against engine-reported timings.prompt_n
+// when present, and against the router's prompt estimate
+// (estimate.bytes_per_token) on the wall-clock fallback path. Smaller prompts
+// (including llama-server's prompt_n = 1 re-evaluation on a full KV cache hit,
+// and short chat continuations) run at single-token speed or are dominated by
+// fixed tokenization and round-trip overhead rather than batched prefill
+// throughput.
 const MinPrefillTokens = 1024
 
 // RecordTiming reports what a streamed response's wall clock showed when the
 // stream carried no engine timings of its own: ttft is the time to the first
 // response byte (queue wait included) and decodePerStream the streamed decode
-// rate in tokens per second (0 when it was not measured). A prefill rate is
-// learned only when the decision counted no cached prefix on the backend
-// (l.Credit == 0, because router-side affinity cannot distinguish a warm cache
-// hit from an evicted slot) and l.prompt is at least MinPrefillTokens.
-// Passthrough requests take no slot and teach nothing; they are ignored.
+// rate in tokens per second (0 when it was not measured). A wall-clock prefill
+// sample is learned only on backends without seed_prefill_tok_per_s configured
+// (a cache-blind TTFT ratio cannot distinguish cold prefill from server-side KV
+// or RAM-cache reuse after a router restart, affinity expiry, or shared system
+// prefix, so seeded backends update prefill throughput only from engine-reported
+// timings), and only when l.Credit == 0, l.prompt >= MinPrefillTokens, and
+// ttft > l.Queued. Passthrough requests take no slot and teach nothing; they
+// are ignored.
 func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
 	if !l.tracked {
 		return
 	}
 	var s Sample
-	if l.Credit == 0 && l.prompt >= MinPrefillTokens && ttft > l.Queued {
+	seededPrefill := l.be != nil && l.be.cfg.SeedPrefillTokS > 0
+	if !seededPrefill && l.Credit == 0 && l.prompt >= MinPrefillTokens && ttft > l.Queued {
 		s.PrefillTokS = float64(l.prompt) / (ttft - l.Queued).Seconds()
 	}
 	s.DecodeTokS = decodePerStream

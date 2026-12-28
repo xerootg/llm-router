@@ -541,7 +541,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	var answer answerTokens
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
-	recordStreamPrefill := func() {
+	defer func() {
 		if !streamed {
 			return
 		}
@@ -550,7 +550,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		} else if ttftDone && !answer.smallUncachedPrompt() {
 			lease.RecordTiming(firstByteTTFT, 0)
 		}
-	}
+	}()
 	for {
 		k, rerr := resp.Body.Read(buf)
 		if k > 0 {
@@ -572,20 +572,17 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			}
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
-				recordStreamPrefill()
 				rl.add("bytes", n, "error", "client disconnected during the response")
 				return 499, retryNone
 			}
 			n += int64(k)
 			if ferr := rc.Flush(); ferr != nil {
-				recordStreamPrefill()
 				rl.add("bytes", n, "error", "client disconnected during the response")
 				return 499, retryNone
 			}
 		}
 		if rerr == io.EOF {
 			if streamed {
-				recordStreamPrefill()
 				// The whole answer arrived: its length in tokens, when the
 				// backend reported one, feeds the answer length the latency
 				// scorer expects. Events are no stand-in: an engine that
@@ -608,14 +605,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				} else if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
-					lease.RecordTiming(0, tokPerSec)
+					lease.RecordRates(0, tokPerSec)
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				}
 			}
 			break
 		}
 		if rerr != nil {
-			recordStreamPrefill()
 			rl.add("bytes", n)
 			if r.Context().Err() != nil {
 				rl.add("error", "client disconnected during the response")

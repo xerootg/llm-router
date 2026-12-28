@@ -160,14 +160,16 @@ about. Known scorers:
   — each seed counts as the initial EWMA sample, clamped to `0.1..100000` and blended with later
   samples at `alpha = 0.25`, and setting only one seed still leaves the backend unmeasured until
   the other rate is observed: prefill from `timings.prompt_per_second` when
-  `timings.prompt_n >= 1024`, else — for streams without `timings` when the decision counted no
-  cached prefix (`credit == 0`) and the prompt estimate is at least `1024` tokens — the prompt
-  estimate over post-queue time to the first streamed byte; smaller prompts, including
-  llama-server's `prompt_n = 1` re-evaluation on a full cache hit, and credited streams without
-  `timings` where affinity cannot tell a cache hit from an evicted slot, leave the prefill
-  estimate unchanged; decode from `timings.predicted_per_second` when `timings.predicted_n >= 2`,
-  else the span of at least 32 streamed token events; non-streamed responses arrive whole and do
-  not feed either rate); a backend with
+  `timings.prompt_n >= 1024`; on backends without `seed_prefill_tok_per_s`, streams that carry no
+  `timings` fall back when `credit == 0` and the prompt estimate is at least `1024` to dividing
+  the prompt estimate by post-queue time to the first streamed byte — a cache-blind fallback that
+  can read high when the server reuses prefixes across restarts, expired affinity entries, or
+  shared system prompts, which is why backends with `seed_prefill_tok_per_s` update prefill only
+  from engine `timings`; smaller prompts, including llama-server's `prompt_n = 1` re-evaluation on
+  a full cache hit, and credited streams without `timings` leave the prefill estimate unchanged;
+  decode from `timings.predicted_per_second` when `timings.predicted_n >= 2`, else the span of at
+  least 32 streamed token events; non-streamed responses arrive whole and do not feed either
+  rate); a backend with
   `signals: fwe` reports engine-measured rates instead while its
   signals body is usable, and the router does not mix in its own samples there. Each backend is
   predicted to prefill only the

@@ -76,12 +76,13 @@ long_prompt:
 #   latency     — predicted seconds to a finished answer of the expected
 #     length, from the prefill and decode rates the router has observed at
 #     that backend (engine-measured on a backend with signals: fwe, otherwise
-#     streamed timings with prompt_n >= 1024 / uncredited >= 1024-token
-#     post-queue TTFT recorded at stream end, seeded optionally when scorers
-#     are enabled by each backend's seed_prefill_tok_per_s and
-#     seed_decode_tok_per_s). Each backend prefills only what its own cache
-#     does not hold, so latency already counts the cache: prefix_cache and
-#     latency cannot both be weighted (the router refuses to start).
+#     streamed timings with prompt_n >= 1024 — or uncredited >= 1024-token
+#     post-queue TTFT on backends without seed_prefill_tok_per_s — recorded
+#     when each stream ends, seeded optionally when scorers are enabled by
+#     each backend's seed_prefill_tok_per_s and seed_decode_tok_per_s). Each
+#     backend prefills only what its own cache does not hold, so latency
+#     already counts the cache: prefix_cache and latency cannot both be
+#     weighted (the router refuses to start).
 #
 # When backends carry seed_prefill_tok_per_s / seed_decode_tok_per_s (or
 # signals: fwe) and differ strongly in speed, weight latency above queue (for

@@ -861,6 +861,17 @@ func TestLeaseRecordTimingSkipsSmallAndCreditedPrompts(t *testing.T) {
 		t.Fatalf("prompt below MinPrefillTokens taught prefill rate %v, want 0", sig["big"].PrefillTokS)
 	}
 
+	// ttft <= Queued (including ttft == 0): must not divide by zero or negative time.
+	zeroTTFT := acquire(t, b, Ask{PromptTokens: 2000, NeedTokens: 3000})
+	zeroTTFT.RecordTiming(0, 20)
+	zeroTTFT.Queued = 5 * time.Second
+	zeroTTFT.RecordTiming(5*time.Second, 20)
+	zeroTTFT.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if sig["big"].PrefillTokS != 0 {
+		t.Fatalf("ttft <= Queued taught prefill rate %v, want 0", sig["big"].PrefillTokS)
+	}
+
 	// Exact MinPrefillTokens (1024) uncredited: teaches 1024 / 10.24s = 100 tok/s.
 	first := acquire(t, b, Ask{PromptTokens: 20000, NeedTokens: 21000, ConversationKey: "conv-1"})
 	first.RecordTiming(200*time.Second, 20)
@@ -934,9 +945,18 @@ backends:
 
 	// Before any response has completed, seed rates let a 150k uncached prompt pick fast over idle slow.
 	big := acquire(t, b, Ask{PromptTokens: 150000, NeedTokens: 158192})
-	defer big.Release(false)
 	if big.Backend != "fast" {
+		big.Release(false)
 		t.Fatalf("150k prompt routed to %s with fast at 3/4 busy, want fast", big.Backend)
+	}
+	// A cache-blind wall-clock RecordTiming (e.g. a warm /v1/messages stream with Credit == 0
+	// right after a router restart) must NOT overwrite seed_prefill_tok_per_s on a seeded backend;
+	// only engine-reported RecordRates updates it.
+	big.RecordTiming(10*time.Millisecond, 60)
+	big.Release(true)
+	sig := b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["fast"].PrefillTokS-935) > 1e-9 {
+		t.Fatalf("wall-clock RecordTiming overwrote seeded prefill rate to %v, want 935", sig["fast"].PrefillTokS)
 	}
 }
 
