@@ -60,11 +60,11 @@ func Credit(signals *Signals, chain []string, spent Spent) (tokens int, pin Pin,
 }
 
 // PinFor returns the pin a spec-following router gives a request it could not
-// credit against any slot (§Slot pinning, the uncredited choice of D3): the
-// idle slot whose (id, epoch) pair the spent set does not name, chosen to
-// lose the least — a slot with no prefix first (nothing resident to evict),
-// then the fewest cached tokens, then the epoch admitted longest ago, then
-// the lowest id. ok is false when every idle slot is already spent, in which
+// credit against any slot (§Slot pinning, the uncredited choice): the idle
+// slot whose (id, epoch) pair the spent set does not name, chosen to lose the
+// least — a slot with no prefix first (nothing resident to evict), then the
+// fewest cached tokens, then the epoch admitted longest ago, then the lowest
+// id. ok is false when every idle slot is already spent, in which
 // case the request is sent unpinned with no credit: that can only cost
 // someone else's pin a 409, never a reuse the router counted on.
 func PinFor(signals *Signals, spent Spent) (pin Pin, ok bool) {
@@ -90,9 +90,9 @@ func PinFor(signals *Signals, spent Spent) (pin Pin, ok bool) {
 	return Pin{Instance: signals.Instance, ID: choice.ID, Epoch: choice.Epoch}, true
 }
 
-// pinForLess orders two uncredited-choice candidates the way D3 ranks them:
-// no resident prefix first, then fewer cached tokens, then the older
-// admission, then the lower id.
+// pinForLess orders two uncredited-choice candidates the way §Slot pinning
+// ranks them: no resident prefix first, then fewer cached tokens, then the
+// older admission, then the lower id.
 func pinForLess(a, b *Slot) bool {
 	if (len(a.Hashes) == 0) != (len(b.Hashes) == 0) {
 		return len(a.Hashes) == 0

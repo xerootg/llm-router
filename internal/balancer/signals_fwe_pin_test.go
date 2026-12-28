@@ -155,7 +155,7 @@ func TestStoreUnspendsMovedEpochs(t *testing.T) {
 	// A body from another instance means a restart: every spent pin is gone
 	// with the old process.
 	b.fwe.spend("fweone", fwesignals.Pin{Instance: testInstance, ID: 1, Epoch: 5})
-	storeFwe(t, b, "fweone", []byte(fmt.Sprintf(`{"schema_version":5,"instance":"feddfeddfeddfedd","draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[{"id":1,"epoch":5,"state":"idle","n_ctx":100000,"cached_tokens":62,"reuse":"full_resident_prefix","prefix":null}]}`)))
+	storeFwe(t, b, "fweone", []byte(`{"schema_version":5,"instance":"feddfeddfeddfedd","draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[{"id":1,"epoch":5,"state":"idle","n_ctx":100000,"cached_tokens":62,"reuse":"full_resident_prefix","prefix":null}]}`))
 	b.mu.Lock()
 	left := len(b.fwe.spent["fweone"])
 	b.mu.Unlock()

@@ -19,10 +19,10 @@ import (
 //
 // A stored body describes the engine as the poll saw it, and the router keeps
 // sending requests between polls. The router closes that gap with the engine's
-// own admission contract: a request sent with a pin takes its slot at finish
-// time, so the pin is recorded as spent the moment it is granted, and a slot
-// that is spent earns nothing until a body shows the pin took effect or is no
-// longer possible:
+// own admission contract: a request sent with a pin takes its slot at
+// admission, so the pin is recorded as spent the moment it is granted, and a
+// slot that is spent earns nothing until a body shows the pin took effect or
+// is no longer possible:
 //
 //   - A body polled after the grant that still shows the slot idle at the
 //     pinned epoch proves nothing (the engine may not have admitted the

@@ -58,8 +58,8 @@ func TestFweSignalsEndToEnd(t *testing.T) {
 		t.Fatalf("chain = %v", chain)
 	}
 	hashes, _ := json.Marshal(chain)
-	signals := fmt.Sprintf(`{"schema_version":3,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},`+
-		`"slots":[{"id":0,"state":"idle","n_ctx":100000,"cached_tokens":140,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[140]}}]}`, hashes)
+	signals := fmt.Sprintf(`{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},`+
+		`"slots":[{"id":0,"state":"idle","n_ctx":100000,"cached_tokens":140,"epoch":1,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[140]}}]}`, hashes)
 	fweb.signalsBody.Store([]byte(signals))
 
 	var b strings.Builder

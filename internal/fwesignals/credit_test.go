@@ -494,10 +494,10 @@ func TestCreditSkipsSpentAndBusy(t *testing.T) {
 	}
 }
 
-// PinFor ranks the idle unspent slots the way D3's uncredited choice does:
-// nothing resident first, then fewer cached tokens, then the older
-// admission, then the lower id — and finds nothing once every idle slot is
-// spent.
+// PinFor ranks the idle unspent slots the way §Slot pinning's uncredited
+// choice does: nothing resident first, then fewer cached tokens, then the
+// older admission, then the lower id — and finds nothing once every idle
+// slot is spent.
 func TestPinForOrder(t *testing.T) {
 	signals := `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[` +
 		`{"id":0,"epoch":9,"state":"idle","n_ctx":8,"cached_tokens":50,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[1]}},` +
