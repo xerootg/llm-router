@@ -19,8 +19,9 @@ import (
 // the request has no chain. The request has no chain when preserve_thinking
 // resolves false, when the resolved reasoning effort is one the template does
 // not know, when a number literal inside messages or tools is not written in
-// its canonical form, when a chain-read top-level field is repeated, or when
-// the body is not valid JSON. salt is the fleet salt
+// its canonical form, when a chain-read top-level field is repeated, when
+// add_generation_prompt is neither a boolean nor null (the server refuses
+// such a request), or when the body is not valid JSON. salt is the fleet salt
 // (placement.signals_salt_env, already trimmed); the empty salt computes
 // unkeyed hashes.
 func Chain(body []byte, salt string) []string {
@@ -46,7 +47,7 @@ func chainInputs(body []byte, salt string) (seedText string, elements []any, key
 		return "", nil, nil, false
 	}
 	if hasDuplicateTopLevelMember(body, "messages", "tools", "chat_template_kwargs",
-		"reasoning_effort", "enable_thinking", "preserve_thinking") {
+		"reasoning_effort", "enable_thinking", "preserve_thinking", "add_generation_prompt") {
 		return "", nil, nil, false
 	}
 	if salt != "" {
@@ -77,12 +78,28 @@ func chainInputs(body []byte, salt string) (seedText string, elements []any, key
 	}
 	// §Seed record: everything but the messages that changes how the request
 	// renders. tools is the request's tools value, or null without one.
+	// add_generation_prompt resolves to the template's default (true) when
+	// absent or null; the server refuses any other non-boolean with 400, and
+	// a request that renders nowhere earns no chain. The raw text decides,
+	// because an explicit null and an absent member must both read as the
+	// default and a decoded map cannot tell them apart.
+	genPrompt := true
+	if value, found := topLevelMember(text, "add_generation_prompt"); found {
+		switch strings.TrimSpace(value) {
+		case "null", "true":
+		case "false":
+			genPrompt = false
+		default:
+			return "", nil, nil, false
+		}
+	}
 	seed := map[string]any{
-		"enable_thinking":   enable,
-		"preserve_thinking": preserve,
-		"reasoning_effort":  effortValue,
-		"template":          "chatml",
-		"tools":             req["tools"],
+		"add_generation_prompt": genPrompt,
+		"enable_thinking":       enable,
+		"preserve_thinking":     preserve,
+		"reasoning_effort":      effortValue,
+		"template":              "chatml",
+		"tools":                 req["tools"],
 	}
 	seedText, err := canonicalJSON(seed)
 	if err != nil {

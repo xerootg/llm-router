@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 )
 
-// Signals is a parsed scheduler-signals body (schema version 3), the form
+// Signals is a parsed scheduler-signals body (schema version 5), the form
 // Credit and Rates read. Parse accepts a body once, when the poll stores it;
 // the readers then answer from the parsed form on every decision.
 //
@@ -29,11 +29,18 @@ import (
 // becoming a parse error.
 type Signals struct {
 	// SchemaVersion is the body's schema_version number literal exactly as
-	// written ("" when absent or null). Only the literal 3 is the version
-	// the router speaks: 3.0, 3e0 and 30e-1 denote the same number but are
+	// written ("" when absent or null). Only the literal 5 is the version
+	// the router speaks: 5.0, 5e0 and 50e-1 denote the same number but are
 	// not the integer the contract specifies, and the reference router
-	// refuses them.
+	// refuses them. Older bodies (4 and below) predate pinning: their
+	// cached_tokens means something a pin cannot make true.
 	SchemaVersion string
+	// Instance is the server instance the body names, and "" unless the
+	// value is a string of exactly 16 lower-case hex characters — the shape
+	// fwe_slot.instance must take for the engine to compare it at all. A
+	// different value means a different process: nothing learned from an
+	// earlier instance applies.
+	Instance string
 	// Draining reports the draining field: false only when the field is
 	// present with the JSON value false. Missing and null read as absent —
 	// a body that does not say whether the server drains earns nothing.
@@ -62,10 +69,11 @@ const (
 	DrainingTrue
 )
 
-// Usable reports whether a body may earn credit and rates at all: the schema
-// version the router speaks, and a server that says it is not draining.
+// Usable reports whether a body may earn credit, pins and rates at all: the
+// schema version the router speaks, a server that says it is not draining,
+// and an instance a pin could name.
 func (s *Signals) Usable() bool {
-	return s.SchemaVersion == "3" && s.Draining == DrainingFalse
+	return s.SchemaVersion == "5" && s.Draining == DrainingFalse && s.Instance != ""
 }
 
 // Slot is one engine slot of a parsed body.
@@ -86,6 +94,17 @@ type Slot struct {
 	Reuse string
 	// Hashes is the slot's prefix chain, empty when absent or null.
 	Hashes []string
+	// State is the slot's work state ("" when absent or null): idle means no
+	// request runs there, so the resident cache the body reports is the one
+	// a request would find.
+	State string
+	// Epoch is the server-wide admission number of the request the slot
+	// last admitted. HasEpoch is false when the field is absent or not a
+	// non-negative integer literal; a slot without an epoch is one no pin
+	// can name, because the engine refuses a pin whose epoch it cannot
+	// compare.
+	Epoch    uint64
+	HasEpoch bool
 }
 
 // Parse reads one signals body. It fails when the body is not valid UTF-8,
@@ -138,6 +157,18 @@ func decodeBody(dec *json.Decoder, s *Signals) error {
 			}
 			if ok {
 				s.SchemaVersion = n.String()
+			}
+		case "instance":
+			tok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("instance: %w", err)
+			}
+			v, ok := tok.(string)
+			if !ok {
+				return fmt.Errorf("instance: %s, want a string", tokenKind(tok))
+			}
+			if len(v) == 16 && hexInstance(v) {
+				s.Instance = v
 			}
 		case "draining":
 			tok, err := dec.Token()
@@ -247,6 +278,26 @@ func decodeSlot(dec *json.Decoder, slot *Slot) error {
 			case nil:
 			default:
 				return fmt.Errorf("slot reuse: %s, want a string or null", tokenKind(tok))
+			}
+		case "state":
+			tok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("slot state: %w", err)
+			}
+			switch v := tok.(type) {
+			case string:
+				slot.State = v
+			case nil:
+			default:
+				return fmt.Errorf("slot state: %s, want a string or null", tokenKind(tok))
+			}
+		case "epoch":
+			n, err := jsonNumber(dec)
+			if err != nil {
+				return fmt.Errorf("slot epoch: %w", err)
+			}
+			if v, err := n.Int64(); err == nil && v >= 0 {
+				slot.Epoch, slot.HasEpoch = uint64(v), true
 			}
 		case "prefix":
 			if err := decodePrefix(dec, slot); err != nil {
@@ -475,6 +526,19 @@ func skipValue(dec *json.Decoder) error {
 	default:
 		return fmt.Errorf("unexpected %v", d)
 	}
+}
+
+// hexInstance reports whether s is 16 lower-case hex characters, the shape
+// fwe_slot.instance must take (§Slot pinning). The caller has checked the
+// length.
+func hexInstance(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // tokenKind names a token for an error message.

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package fwesignals implements the router side of the fwe scheduler-signals
-// contract (GET /fwe/v1/signals, schema version 3): the prefix chain a chat
-// request hashes to, and the cached-token credit and throughput rates a
+// contract (GET /fwe/v1/signals, schema version 5): the prefix chain a chat
+// request hashes to, and the cached-token credit, pin and throughput rates a
 // signals body earns it. The rules follow docs/spec/scheduler-signals.md in
 // the fwe-engine repository. Wherever a value is unknown, malformed or
 // refused the answer is zero or no chain, so a router using this package can
