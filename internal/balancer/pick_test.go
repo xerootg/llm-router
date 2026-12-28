@@ -205,8 +205,8 @@ func TestPredictedSeconds(t *testing.T) {
 func TestLatencyScores(t *testing.T) {
 	views := pickViews()
 	w := ScorerWeights{Latency: 1}
-	// 40,000 uncached prompt tokens and a 100-token answer on the reviewer's
-	// repro backend: 40,000/3,000 + 100/100 = 14.33 seconds.
+	// 40,000 uncached prompt tokens and a 100-token answer:
+	// 40,000/3,000 + 100/100 = 14.33 seconds.
 	r := Request{PromptTokens: 40_000, NeedTokens: 40_100, ExpectedOutputTokens: 100, UncachedTokens: 40_000}
 	measured := BackendSignals{PrefillTokS: 3000, DecodeTokS: 100}
 
@@ -244,6 +244,16 @@ func TestLatencyScores(t *testing.T) {
 			t.Fatalf("got %v, want 0 for both", got)
 		}
 	})
+	t.Run("zero-second candidate scores 1 while slower candidate scores 0", func(t *testing.T) {
+		zeroOut := Request{PromptTokens: 1000, NeedTokens: 1000, ExpectedOutputTokens: 0}
+		sig := map[string]BackendSignals{
+			"big":   {CachedPrefix: 1000, PrefillTokS: 1000, DecodeTokS: 100},
+			"small": {CachedPrefix: 0, PrefillTokS: 10, DecodeTokS: 100},
+		}
+		if got, _ := latencyScores(zeroOut, views, []int{0, 1}, sig, w); got[0] != 1 || got[1] != 0 {
+			t.Fatalf("got %v, want [1 0]", got)
+		}
+	})
 	t.Run("latency weight off: nothing computed", func(t *testing.T) {
 		sig := map[string]BackendSignals{"big": {}, "small": measured}
 		if got, _ := latencyScores(r, views, []int{0, 1}, sig, ScorerWeights{Latency: 0}); got[0] != 0 || got[1] != 0 {
@@ -252,10 +262,10 @@ func TestLatencyScores(t *testing.T) {
 	})
 }
 
-// The reviewer's repro: a backend's cache discount is its own. The affinity
-// backend holds 50,000 cached tokens of a 51,000-token prompt; the rival
-// holds nothing and must prefill all 51,000 — not the 1,000-token growth the
-// shared affinity estimate would have lent it.
+// A backend's cache discount is its own. The affinity backend holds 50,000
+// cached tokens of a 51,000-token prompt; the rival holds nothing and must
+// prefill all 51,000 — not the 1,000-token growth the shared affinity estimate
+// would have lent it.
 func TestLatencyPerBackendUncached(t *testing.T) {
 	views := pickViews()
 	r := Request{PromptTokens: 51_000, NeedTokens: 51_100, ExpectedOutputTokens: 100, Affinity: "big", CachedTokens: 50_000, UncachedTokens: 1000}
@@ -361,10 +371,10 @@ func TestPickUnmeasuredWithOneMoreFreeSlot(t *testing.T) {
 	}
 }
 
-// The reviewer's placement cases under the relative latency score: a
-// ten-times-slower backend keeps scoring a tenth of the fastest one however
-// big the numbers grow, so a free slot cannot buy back a tenfold slowdown,
-// but a real cached prefix still wins.
+// Placement cases under the relative latency score: a ten-times-slower backend
+// keeps scoring a tenth of the fastest one however big the numbers grow, so a
+// free slot cannot buy back a tenfold slowdown, but a real cached prefix still
+// wins.
 func TestRelativeLatencyPlacement(t *testing.T) {
 	views := []View{
 		{Name: "fast", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1},

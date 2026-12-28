@@ -315,8 +315,6 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 		{"lone high surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\ud800le"`},
 		{"lone low surrogate escape in a skipped field", `"state":"idle"`, `"state":"id\udc00le"`},
 		{"high surrogate followed by a plain character", `"state":"idle"`, `"state":"\ud800A"`},
-		// Split in two so the escape stays an escape: written whole, it was
-		// decoded to a plain character on the way into this file.
 		{"high surrogate followed by a non-surrogate escape", `"state":"idle"`, `"state":"\ud800\u00` + `41"`},
 		{"lone surrogate escape in an unknown key", `"queue_depth":0`, `"queue_depth":0,"x\ud800":1`},
 	}
@@ -333,9 +331,7 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 	}
 	// A proper surrogate pair escape, a literal non-BMP character and a literal
 	// non-ASCII character are valid — here in a field the router skips, since a
-	// known field's value would stop being the value the router reads. The
-	// escape is split in two so it stays an escape: written whole, it was
-	// decoded to the literal character on the way into this file.
+	// known field's value would stop being the value the router reads.
 	for _, ok := range []string{`"note":"\ud83d\u` + `de00"`, `"note":"😀"`, `"note":"idlé"`} {
 		body := strings.Replace(good, `"queue_depth":0,`, `"queue_depth":0,`+ok+`,`, 1)
 		s, err := Parse([]byte(body))

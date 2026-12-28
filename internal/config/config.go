@@ -179,7 +179,8 @@ type Placement struct {
 	// scorers are configured.
 	AffinityMargin float64 `yaml:"affinity_margin"`
 	// ExpectedOutputTokens seeds the router-wide average answer length the
-	// latency scorer predicts with (default 512). The average follows the
+	// latency scorer predicts with (default 512; 0 or omitting the field keeps
+	// that default). The average follows the
 	// answers the router streams back, in tokens: each successful
 	// text/event-stream answer counts the token count its backend reports
 	// in its chunks, usage.completion_tokens or timings.predicted_n. An

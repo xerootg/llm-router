@@ -134,9 +134,11 @@ func latencyScores(r Request, views []View, candidates []int, sig map[string]Bac
 		switch {
 		case !measured[i]:
 			// scores[i] stays 0.
-		case fastest <= 0:
-			// Every measured candidate predicts an instant answer.
+		case seconds[i] <= 0:
 			scores[i] = 1
+		case fastest <= 0:
+			// Another measured candidate predicted zero seconds; a positive
+			// prediction scores 0 against it.
 		default:
 			scores[i] = fastest / seconds[i]
 		}
