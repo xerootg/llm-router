@@ -69,7 +69,7 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 	mux.HandleFunc("GET /fwe/v1/signals", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(f.currentSignals())
 	})
-	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+	handleCompletion := func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.bodies = append(f.bodies, string(raw))
@@ -83,8 +83,7 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 
 		f.mu.Lock()
 		if f.failStatus != 0 {
-			// The engine refuses before it would run the request: the pin's
-			// slot stays where it is.
+			// The engine answers with failStatus without advancing the slot.
 			st := f.failStatus
 			f.mu.Unlock()
 			f.writeStatus(w, st, `{"error":{"type":"bad_request","code":"nope"}}`)
@@ -119,7 +118,9 @@ func newFakeFwe(t *testing.T) *fakeFwe {
 		_, _ = io.WriteString(w, "data: {\"n\":1}\n\ndata: {\"n\":2}\n\n")
 		_, _ = fmt.Fprintf(w, "data: {\"timings\":{\"predicted_n\":16,\"cache_n\":%d}}\n\n", f.cacheNValue())
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	})
+	}
+	mux.HandleFunc("POST /v1/chat/completions", handleCompletion)
+	mux.HandleFunc("POST /v1/completions", handleCompletion)
 	// The engine serves no embeddings endpoint: whatever arrives there is
 	// refused with a plain 404, the way an engine that only generates does.
 	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
@@ -681,5 +682,72 @@ func TestNoOvercountWhenCacheExact(t *testing.T) {
 
 	if text := renderMetrics(t, r.reg); strings.Contains(text, "llm_router_fwe_credit_overcount_total{") {
 		t.Error("exact cache reuse counted as an overcount")
+	}
+}
+
+// POST /v1/completions is the other endpoint §Slot pinning defines fwe_slot
+// on: a chainless text completion is pinned to the uncredited fallback slot.
+func TestTextCompletionsIsPinned(t *testing.T) {
+	f := newFakeFwe(t)
+	r := newFweRig(t, f)
+
+	rawBody := []byte(`{"model":"m","prompt":"Once upon a time","stream":false,"max_tokens":16}`)
+	resp := postPath(t, r.url, vipKey, "/v1/completions", rawBody)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	bodies := waitBodies(t, f, 1)
+	pin := string(fwesignals.Pin{Instance: fweInstance, ID: 2, Epoch: 3}.JSON())
+	want := `{"fwe_slot":` + pin + `,` + string(rawBody)[1:]
+	if bodies[0] != want {
+		t.Fatalf("body =\n%s\nwant\n%s", bodies[0], want)
+	}
+}
+
+// A 200 or a 500 may follow an engine admission, so neither unspends its pin:
+// while the poll picture has not moved on, the next request skips that pair.
+func TestStatusesAfterPossibleAdmissionKeepPinSpent(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("%d", status), func(t *testing.T) {
+			f := newFakeFwe(t)
+			const content = "Name the planets."
+			publishChain(t, f, false, content)
+			r := newFweRig(t, f)
+			f.freeze()
+			if status != http.StatusOK {
+				f.mu.Lock()
+				f.failStatus = status
+				f.mu.Unlock()
+			}
+
+			resp := chat(context.Background(), t, r.url, vipKey, false, content)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != status {
+				t.Fatalf("first status = %d, want %d", resp.StatusCode, status)
+			}
+
+			f.mu.Lock()
+			f.failStatus = 0
+			f.mu.Unlock()
+			resp2 := chat(context.Background(), t, r.url, vipKey, false, content)
+			_, _ = io.Copy(io.Discard, resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusOK {
+				t.Fatalf("second status = %d, want 200", resp2.StatusCode)
+			}
+
+			bodies := waitBodies(t, f, 2)
+			first := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+			second := string(fwesignals.Pin{Instance: fweInstance, ID: 2, Epoch: 3}.JSON())
+			if !strings.Contains(bodies[0], `"fwe_slot":`+first) {
+				t.Errorf("first request does not pin slot 0 epoch 4: %s", bodies[0])
+			}
+			if !strings.Contains(bodies[1], `"fwe_slot":`+second) {
+				t.Errorf("second request did not skip spent slot 0 epoch 4: %s", bodies[1])
+			}
+		})
 	}
 }

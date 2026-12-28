@@ -138,9 +138,11 @@ func (s *fweSignals) unspend(name string, p fwesignals.Pin) {
 }
 
 // Signals builds one entry per view. An fwe backend with a usable body speaks
-// only from that body: the credit and the pin come from the engine's own
-// account of its slots — a request without a chain earns no credit and is
-// pinned to the fallback choice — and the rates are the engine's measurements
+// only from that body: for pinnable completion requests that have not given up
+// pinning the backend, the credit and the pin come from the engine's own
+// account of its slots (a completion request without a chain earns no credit
+// and is pinned to the fallback choice), while any other slot path earns no
+// credit and gets no pin; the rates are the engine's measurements
 // for the bucket at the view's current load, a load past the measured buckets
 // using the last measured bucket. Nothing the router estimates is mixed in.
 // The pins the router has spent are removed from the choice as the spent set

@@ -497,9 +497,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	// dead pin twice. Any other 409 is relayed as the engine answered it,
 	// and proves the request was never admitted.
 	if lease.Pinned && resp.StatusCode == http.StatusConflict {
-		// A read error leaves conflict partial, so readSlotConflict says
-		// "no" and the body falls to the relay loop below, where a stream
-		// error surfaces to the client the way any broken answer does.
+		// A read error before a complete conflict object arrives makes
+		// readSlotConflict return false so the body falls to the relay loop
+		// below; if a complete conflict object was already read, retrying is
+		// still right.
 		conflict, _ := io.ReadAll(io.LimitReader(resp.Body, maxConflictBody))
 		if code, ok := readSlotConflict(conflict); ok {
 			p.mSlotConflicts.Inc(lease.Backend, conflictCode(code))

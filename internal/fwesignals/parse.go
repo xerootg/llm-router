@@ -79,15 +79,16 @@ func (s *Signals) Usable() bool {
 // Slot is one engine slot of a parsed body.
 type Slot struct {
 	// ID is the slot's conversation index, stable while the server runs.
-	// A non-number (including null) or a non-integer number is a parse
-	// error. HasID is false when the field is absent or negative; a slot
-	// without an id earns nothing, because a grant could not be recorded
-	// against it.
+	// A non-number (including null) or a number that is not an int64
+	// integer literal is a parse error. HasID is false when the field is
+	// absent or negative; a slot without an id earns nothing, because a
+	// grant could not be recorded against it.
 	ID    int64
 	HasID bool
 	// CachedTokens is the token count the slot reports as resident. A
-	// non-number other than null, or a non-integer number, is a parse
-	// error. HasCached is false when the field is absent or null.
+	// non-number other than null, or a number that is not an int64 integer
+	// literal, is a parse error. HasCached is false when the field is
+	// absent or null.
 	CachedTokens int
 	HasCached    bool
 	// Reuse is the slot's reuse claim ("" when absent or null).

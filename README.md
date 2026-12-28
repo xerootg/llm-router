@@ -226,10 +226,10 @@ that is spent earns nothing until a body shows the pin took effect or can no lon
   refusal other than a 409 slot conflict, a 503, a body the proxy cannot attach the pin to) gives
   its pin back at once, so the slot can be chosen again without waiting for a poll.
 
-A request sent without credit is also pinned — to an unspent idle slot chosen to lose the least
-(nothing resident first, then the fewest cached tokens, then the oldest admission, then the lowest
-id) — so a new conversation spends only the slot it takes instead of making every slot's credit
-wait for it. When every idle slot is already spent, the request is sent unpinned with no credit. A
+A completion request sent without credit is also pinned — to an unspent idle slot chosen to lose
+the least (nothing resident first, then the fewest cached tokens, then the oldest admission, then
+the lowest id) — so a new conversation spends only the slot it takes instead of making every slot's
+credit wait for it. When every idle slot is already spent, the request is sent unpinned with no credit. A
 request the engine refuses with a 409 naming a slot conflict is retried on the same backend, up to
 two conflicts, skipping the refused pair (which stays spent) so another unspent idle slot is pinned
 when one remains; after two conflicts the request is sent unpinned and uncredited — it still takes
@@ -244,8 +244,8 @@ and `POST /v1/completions`: any other slot path (embeddings, rerank) is still pl
 engine's rates, but earns no cache credit and sends no `fwe_slot`, so a stream of such requests
 cannot spend the backend's slots. Every `4xx` refusal other than a 409 slot conflict — a 401, a
 404 for a path the engine does not serve, a 413 — plus a 503, a connection error, and a body the
-proxy cannot attach the pin to, give the pin back at once: the engine sends every one of them
-before it would run the request, so the slot it named was never taken.
+proxy cannot attach the pin to, give the pin back at once: each happens before the engine would
+run the request, so the slot the pin named was never taken.
 
 While the signals poll fails, the backend's stored signals body and spent pins are dropped until
 the next successful poll; the same drop happens when the backend's health changes or a request to
