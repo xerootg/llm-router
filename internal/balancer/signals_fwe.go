@@ -105,10 +105,10 @@ func slotAtEpoch(body *fwesignals.Signals, id int64, epoch uint64) bool {
 }
 
 // drop forgets a backend's body and its spent pins. A backend that stops
-// answering, flaps health, or failed a request earns no credit rather than
-// credit from a stale snapshot: the contract's cache state changes as slots
-// turn over, an old body can promise a prefix the engine no longer holds,
-// and a restarted process holds nothing at all.
+// answering, flaps health, or failed a request earns no contract credit or pin
+// rather than credit from a stale snapshot: the contract's cache state changes
+// as slots turn over, an old body can promise a prefix the engine no longer
+// holds, and a restarted process holds nothing at all.
 func (s *fweSignals) drop(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

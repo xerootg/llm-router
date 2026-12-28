@@ -287,12 +287,11 @@ type Backend struct {
 	MaxBusySlots int `yaml:"max_busy_slots"`
 	// Signals selects the scheduler-signals source this backend publishes:
 	// "fwe" polls GET /fwe/v1/signals (the fwe engine's contract, schema
-	// version 3) for prompt-cache prefixes and measured rates. Empty, the
-	// default, means the backend publishes no signals and the router estimates
-	// them as it does without the contract. A backend that cannot answer the
-	// signals request earns no cache credit from it, and neither does any of
-	// its slots while a request the router sent there without credit is still
-	// running (the engine may evict any idle slot for it).
+	// version 5) for prompt-cache prefixes, slot pins and measured rates.
+	// Empty, the default, means the backend publishes no signals and the
+	// router estimates them as it does without the contract. A backend that
+	// cannot answer the signals request earns no cache credit from it and is
+	// never sent a pin: the router falls back to its own estimates for it.
 	Signals  string   `yaml:"signals"`
 	Health   Health   `yaml:"health"`
 	Capacity Capacity `yaml:"capacity"`

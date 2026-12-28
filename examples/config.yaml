@@ -135,7 +135,7 @@ backends:
     fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt);
                              # no effect with placement.scorers (latency compares measured rates)
     # signals: fwe             # poll GET /fwe/v1/signals (fwe scheduler-signals contract,
-                             # schema 3) for real cache credit and engine-measured rates;
+                             # schema 5) for real cache credit, slot pins and engine-measured rates;
                              # needs placement.scorers. Poll interval = capacity.poll_interval
     # max_busy_slots: 2        # optional: no new conversation here once 2 slots are busy (a prompt being
                              # read or an answer being generated); the next backend with room gets it, else

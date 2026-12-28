@@ -156,15 +156,16 @@ about. Known scorers:
 - `latency` — the predicted seconds to a finished answer of the expected length, from the prefill
   and decode rates the router has observed at that backend (an EWMA over its own measurements of
   the responses it served there: prefill from the time to the first response byte, decode from the
-  streamed events); a backend with `signals: fwe` reports engine-measured rates instead, and the
-  router does not mix in its own samples there. Each backend is predicted to prefill only the
+  streamed events); a backend with `signals: fwe` reports engine-measured rates instead while its
+  signals body is usable, and the router does not mix in its own samples there. Each backend is
+  predicted to prefill only the
   prompt its own cache does not hold (the same cache `prefix_cache` would weigh), and to decode the
   expected answer length: a router-wide average of the answers it has streamed back, seeded from
   `placement.expected_output_tokens` (default 512) and capped by the request's own `max_tokens` (or
   `estimate.default_max_tokens`). The average is in tokens, the unit of both decode rates: each
   streamed answer adds the token count its backend reports in its stream, `usage.completion_tokens`
   (sent when the request asks for `stream_options.include_usage`) or else `timings.predicted_n`
-  (llama-server's final chunk; an fwe engine's only when the request sets `timings_per_token`). A
+  (llama-server's final chunk; an fwe engine's on the final chunk by default). A
   stream that reports neither teaches the average nothing, and so does an answer that does not
   stream. Event counts are not used: an engine that holds a tool call back streams it as a few
   events. The score is relative to the
@@ -192,42 +193,59 @@ leaves the backend whose cache holds its conversation prefix.
 ### fwe signals (`signals: fwe`)
 
 A backend with `signals: fwe` polls `GET /fwe/v1/signals` (the fwe scheduler-signals contract,
-schema version 3) every `capacity.poll_interval`. The engine publishes, per slot, the hash chain of
-the conversation it holds and how many of its prompt tokens are cache-resident. The router hashes
-the request body the same way (BLAKE3 over the RFC 8785 canonical JSON of the parsed messages and
-tools, seeded by the thinking-control settings), so a chain match is the engine's own report that
-it still holds those tokens. Credit is only given when a slot's whole published hash sequence is a
-prefix of the request's chain and the slot reports `reuse: full_resident_prefix`, never more than
-the slot's `cached_tokens`. A draining engine (or one that does not say whether it drains), a
-`schema_version` other than the literal `3` (`3.0` and `3e0` included), a body that is not valid
-UTF-8, escapes half of a surrogate pair, repeats a key, or carries a known key with the wrong type
-(the last four are dropped like a failed poll), a request with thinking preservation off, and a
-non-canonical number in the request text (which leaves the request without a chain) earn nothing;
-fields the router does not know are skipped. The same body
+schema version 5) every `capacity.poll_interval`. The engine publishes an instance id (a new value
+every time its process restarts) and, per slot, an epoch (which advances each time the slot is
+admitted to), the hash chain of the conversation it holds and how many of its prompt tokens are
+cache-resident. The router hashes the request body the same way (BLAKE3 over the RFC 8785 canonical
+JSON of the parsed messages and tools, seeded by the thinking-control and generation-prompt
+settings), so a chain match is
+the engine's own report that it still holds those tokens. Credit is only given when a slot's whole
+published hash sequence is a prefix of the request's chain, the slot reports
+`reuse: full_resident_prefix`, and the slot is idle and unspent, never more than the slot's
+`cached_tokens`. A draining engine (or one that does not say whether it drains), a body without a
+16-digit lower-case hex instance id, a `schema_version` other than the literal `5` (`5.0` and `5e0`
+included), a body that is not valid UTF-8, escapes half of a surrogate pair, repeats a key, or
+carries a known key with the wrong type (the last four are dropped like a failed poll), a request
+with thinking preservation off, a non-boolean non-null `add_generation_prompt`, and a non-canonical
+number in the request text (which leave the request without a chain) earn nothing; fields the
+router does not know are skipped. The same body
 supplies engine-measured prefill and decode rates for the `latency` scorer.
 
-A body describes the engine as its poll saw it, and the router keeps sending requests in between,
-so it remembers every request it sends to an fwe backend (whatever rule chose the backend, priority
-and passthrough requests included) until a stored body can no longer be wrong about it:
+A body describes the engine as its poll saw it, and the router keeps sending requests in between.
+The router closes that gap with the engine's own admission contract: a request sent with a pin
+takes its slot at admission, so every pin is recorded as spent the moment it is granted, and a slot
+that is spent earns nothing until a body shows the pin took effect or can no longer take effect:
 
-- A request sent with credit from a slot takes that slot. The slot earns nothing more until a body
-  polled after the request was sent shows the slot busy or holding a different chain, or until the
-  request has ended and a body polled after it ended is stored. A poll that merely started after the
-  request was sent is not enough: the engine may not have taken the request yet.
-- A request sent without credit can evict any idle cached slot: the engine gives it the free slot it
-  admitted longest ago, cached or not, and the body does not say which slot that is. While such a
-  request is in flight, **no slot on that backend earns cache credit** until it has ended and a body
-  polled after it ended is stored. On a busy fwe backend this costs most of the cache credit for as
-  long as a request without credit (a new conversation, or a copy of a request whose slot is already
-  taken) is streaming there. The router accepts that cost rather than credit a slot the engine may
-  evict.
+- A body polled after the grant that still shows the slot idle at the pinned epoch proves nothing
+  (the engine may not have admitted the request yet); the pin stays spent.
+- A body that shows the slot at a different epoch, or gone, means the engine moved that slot past
+  the pin: the pin cannot take effect any more, and the entry is dropped.
+- A body from a different instance means the process restarted; every spent pin of that backend is
+  dropped with it.
+- A lease released without the engine ever admitting its request (a connection error, a refusal
+  like a 400 or an ordinary 409, a body the proxy cannot attach the pin to) gives its pin back at
+  once, so the slot can be chosen again without waiting for a poll.
 
-While the signals poll fails, the backend keeps no signals at all: no cache credit and no rates,
-until the next successful poll. The same drop happens when the backend's health changes or a
-request to it fails to connect: a restarted process holds no cache, and a failing one cannot be
-trusted. A poll already in flight when the body is dropped is discarded when it arrives. Requests
-still in flight at a drop stay remembered. `signals_age_ms` in `/status` shows how old the last
-successful poll is (fwe backends only).
+A request sent without credit is also pinned — to an unspent idle slot chosen to lose the least
+(nothing resident first, then the fewest cached tokens, then the oldest admission, then the lowest
+id) — so a new conversation spends only the slot it takes instead of making every slot's credit
+wait for it. When every idle slot is already spent, the request is sent unpinned with no credit. A
+request the engine refuses with a 409 naming a slot conflict is retried on the same backend, up to
+two conflicts, skipping the refused pair (which stays spent) so another unspent idle slot is pinned
+when one remains; after two conflicts the request is sent unpinned and uncredited — it still takes
+a slot at the engine's own choice. `llm_router_fwe_slot_conflicts_total` counts the conflicts, by
+backend and the engine's error code (unknown codes record as `other`). A finished pinned request
+the engine served for fewer prompt tokens than the router credited is counted by
+`llm_router_fwe_credit_overcount_total`: any positive count means the router counted on a slot that
+did not pay out.
+
+While the signals poll fails, the backend's stored signals body and spent pins are dropped until
+the next successful poll; the same drop happens when the backend's health changes or a request to
+it fails to connect, because a restarted process holds no cache and a failing one cannot be
+trusted. An fwe backend without a usable schema 5 body (poll failing, not polled yet, or publishing
+an older schema) is treated like a llama-server backend: the router falls back to its own affinity
+estimate and observed rates for it and never sends it a pin. `signals_age_ms` in `/status` shows
+how old the last successful poll is (fwe backends only).
 
 `placement.signals_salt_env` optionally names an env var holding a fleet-wide salt shared with the
 engines' signal publishing; with it set, request chains are hashed with that salt keyed, matching
@@ -264,6 +282,8 @@ Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_r
 `llm_router_rejected_total{reason}`,
 `llm_router_responses_total{backend,code}`, `llm_router_upstream_errors_total{backend,kind}`,
 `llm_router_connect_retries_total`, `llm_router_health_transitions_total`,
+`llm_router_fwe_slot_conflicts_total{backend,code}`,
+`llm_router_fwe_credit_overcount_total{backend}`,
 `llm_router_ttft_seconds` (histogram by backend; time to the first response byte — the time to first
 token on llama-server, queue wait included), `llm_router_queue_wait_seconds` (histogram by queue reason;
 the time a queued request waited for a slot), `llm_router_decode_tokens_per_second` (histogram by
