@@ -189,3 +189,106 @@ backends: [{name: a, url: 'http://x.example'}]
 		t.Fatal("negative min_free_slots must fail")
 	}
 }
+
+func TestPlacementConfig(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	c, err := Parse([]byte("placement: {scorers: {queue: 1, latency: 2}}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.Scorers["queue"] != 1 || c.Placement.Scorers["latency"] != 2 || len(c.Placement.Scorers) != 2 {
+		t.Fatalf("scorers: %+v", c.Placement.Scorers)
+	}
+	if c.Placement.AffinityMargin != 0.05 {
+		t.Fatalf("margin %v, want the 0.05 default", c.Placement.AffinityMargin)
+	}
+
+	// An explicit margin is kept.
+	c, err = Parse([]byte("placement: {scorers: {queue: 1}, affinity_margin: 0.2}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.AffinityMargin != 0.2 {
+		t.Fatalf("margin %v, want 0.2", c.Placement.AffinityMargin)
+	}
+
+	// No placement section: no scorers.
+	c, err = Parse([]byte(backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.Scorers != nil {
+		t.Fatalf("scorers %+v without a placement section, want nil", c.Placement.Scorers)
+	}
+
+	// An empty placement section or empty scorers map: also no scorers.
+	for _, y := range []string{"placement: {}\n" + backends, "placement: {scorers: {}}\n" + backends} {
+		c, err = Parse([]byte(y), env(nil), os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Placement.Scorers != nil {
+			t.Fatalf("scorers %+v for %q, want nil", c.Placement.Scorers, y)
+		}
+	}
+}
+
+func TestPlacementConfigErrors(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	for _, y := range []string{
+		"placement: {scorers: {speed: 1}}",  // unknown scorer
+		"placement: {scorers: {queue: 0}}",  // zero weight
+		"placement: {scorers: {queue: -1}}", // negative weight
+		"placement: {scorers: {queue: 1}, affinity_margin: -0.1}",
+		"placement: {scorers: {queue: 1}, affinity_margin: 1.5}",
+	} {
+		if _, err := Parse([]byte(y+"\n"+backends), env(nil), os.ReadFile); err == nil {
+			t.Fatalf("%q parsed, want an error", y)
+		}
+	}
+}
+
+// The latency scorer already counts each backend's cached prefix as prefill
+// time saved: a config that also weights prefix_cache counts the same cache
+// twice and is refused, with an error that names both keys and says why.
+func TestPlacementRefusesCacheCountedTwice(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	_, err := Parse([]byte("placement: {scorers: {prefix_cache: 10, queue: 1, latency: 1}}\n"+backends), env(nil), os.ReadFile)
+	if err == nil {
+		t.Fatal("prefix_cache and latency both weighted parsed, want an error")
+	}
+	for _, want := range []string{"prefix_cache", "latency", "twice"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	// Either one alone is fine.
+	for _, y := range []string{"placement: {scorers: {prefix_cache: 10, queue: 1}}", "placement: {scorers: {queue: 2, latency: 1}}"} {
+		if _, err := Parse([]byte(y+"\n"+backends), env(nil), os.ReadFile); err != nil {
+			t.Errorf("%q: %v", y, err)
+		}
+	}
+}
+
+// expected_output_tokens defaults to 512, keeps an explicit value, and
+// refuses a negative one.
+func TestPlacementExpectedOutputTokens(t *testing.T) {
+	backends := "backends: [{name: a, url: 'http://x.example'}]"
+	c, err := Parse([]byte("placement: {scorers: {queue: 2, latency: 1}}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.ExpectedOutputTokens != 512 {
+		t.Errorf("default expected_output_tokens = %d, want 512", c.Placement.ExpectedOutputTokens)
+	}
+	c, err = Parse([]byte("placement: {scorers: {queue: 2, latency: 1}, expected_output_tokens: 2000}\n"+backends), env(nil), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Placement.ExpectedOutputTokens != 2000 {
+		t.Errorf("expected_output_tokens = %d, want 2000", c.Placement.ExpectedOutputTokens)
+	}
+	if _, err := Parse([]byte("placement: {scorers: {latency: 1}, expected_output_tokens: -1}\n"+backends), env(nil), os.ReadFile); err == nil {
+		t.Error("a negative expected_output_tokens parsed, want an error")
+	}
+}

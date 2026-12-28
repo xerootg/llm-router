@@ -8,12 +8,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"sync"
 	"time"
 
 	"github.com/xerootg/llm-router/internal/config"
+	"github.com/xerootg/llm-router/internal/fwesignals"
 	"github.com/xerootg/llm-router/internal/metrics"
 )
 
@@ -34,6 +36,18 @@ type Ask struct {
 	// Passthrough requests take no slot: they go to the most preferred healthy backend.
 	Passthrough bool
 	Exclude     map[string]bool
+	// Chain is the request's fwe prefix chain (one hash per chain element,
+	// nil without a chain), computed once from the raw request body by the
+	// caller when an fwe signal source is in the fleet. It rides along so a
+	// queued request keeps the chain of the body it was admitted with.
+	Chain []string
+	// Pinnable says the request is on an endpoint the contract defines
+	// fwe_slot for. Set by the proxy path from the request's path.
+	Pinnable bool
+	// Unpinned lists backends that get no fwe credit and no pin in this
+	// request's decision (the router has stopped pinning them for it). Set
+	// by the proxy path when a backend kept refusing the request's pin.
+	Unpinned map[string]bool
 }
 
 // Lease is a granted backend for one request. Release it when the response ends.
@@ -43,27 +57,84 @@ type Lease struct {
 	Reason  string
 	// Queued is how long the request waited for this lease.
 	Queued time.Duration
+	// Pin is the fwe slot pin that was spent when the lease was granted,
+	// Pinned says there is one, and Credit is the cached prefix the decision
+	// counted on the backend. The proxy sends the pin with the request and
+	// reports back, through NotAdmitted, when the engine never admitted it.
+	Pin    fwesignals.Pin
+	Pinned bool
+	Credit int
 
-	id       uint64
-	b        *Balancer
-	be       *backend
-	start    time.Time
-	need     int
-	prompt   int
-	convKey  string
-	once     sync.Once
-	tracked  bool
-	priority bool
+	id          uint64
+	b           *Balancer
+	be          *backend
+	start       time.Time
+	need        int
+	prompt      int
+	convKey     string
+	once        sync.Once
+	tracked     bool
+	priority    bool
+	notAdmitted bool
 	// seen and expectBusy track when /slots starts to show the lease
 	// (backend.observe). Guarded by Balancer.mu.
 	seen       bool
 	expectBusy int
 }
 
+// NotAdmitted reports that the engine never admitted the request this lease
+// was granted for: the backend refused it in a way that proves no admission
+// took place (a connection error, or a refusal the engine sends before it
+// would run the request). Release then gives the spent pin back at once, so
+// the slot can be chosen again without waiting for a poll. Call it before
+// Release, from the same request path.
+func (l *Lease) NotAdmitted() {
+	l.notAdmitted = true
+}
+
 // Release returns the slot. served reports a successful response, which
 // records conversation affinity.
 func (l *Lease) Release(served bool) {
 	l.once.Do(func() { l.b.release(l, served) })
+}
+
+// RecordTiming reports what the response showed, so the placement signal
+// source's history tracks the backend: ttft is the time to the first response
+// byte (queue wait included) and decodePerStream the streamed decode rate in
+// tokens per second (0 when it was not measured). The prefill rate is
+// estimated as the prompt over the part of the ttft after the queue wait.
+// Passthrough requests take no slot and teach nothing; they are ignored.
+func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
+	if !l.tracked {
+		return
+	}
+	var s Sample
+	if l.prompt > 0 && ttft > l.Queued {
+		s.PrefillTokS = float64(l.prompt) / (ttft - l.Queued).Seconds()
+	}
+	s.DecodeTokS = decodePerStream
+	l.b.RecordSample(l.Backend, s)
+}
+
+// RecordAnswer reports the length in tokens of a successful streamed answer,
+// as the backend counted it, so the latency scorer expects answers as long
+// as the ones the router actually streams. Passthrough requests are ignored.
+func (l *Lease) RecordAnswer(tokens int) {
+	if !l.tracked || tokens < 0 {
+		return
+	}
+	l.b.recordAnswer(tokens)
+}
+
+// answerAlpha is the weight of each new answer in the answer-length average.
+// Answer lengths vary far more from one request to the next than rates do,
+// so it moves slower than the rate averages.
+const answerAlpha = 0.1
+
+func (b *Balancer) recordAnswer(tokens int) {
+	b.mu.Lock()
+	b.answerTokens = b.answerTokens*(1-answerAlpha) + float64(tokens)*answerAlpha
+	b.mu.Unlock()
 }
 
 type grant struct {
@@ -91,6 +162,18 @@ type Balancer struct {
 	waiters  []*waiter
 	seq      uint64
 	aff      *affinityCache
+	// signals is the placement signal source, nil without placement.scorers
+	// (the preference-order pick needs no signals).
+	signals Sampler
+	// fwe is the signals source when any backend publishes the fwe
+	// scheduler-signals contract; its poll loops run from Run. nil otherwise.
+	fwe *fweSignals
+	// answerTokens is the router-wide average length of the answers it has
+	// streamed back, in tokens, seeded from
+	// placement.expected_output_tokens. One average for the whole fleet:
+	// answer length belongs to the workload, and an average per backend would
+	// make the backend that happened to get the long answers look slower.
+	answerTokens float64
 
 	// Maintenance lease state (see lease.go). maintWake is replaced (closed
 	// and remade) whenever any lease changes, so waiters can select on it.
@@ -99,13 +182,14 @@ type Balancer struct {
 	maintMinFree int
 	maintWake    chan struct{}
 
-	mRouted      *metrics.Vec
-	mRejected    *metrics.Vec
-	mWaitSeconds *metrics.Histogram
-	mQueued      *metrics.Vec
-	mTransitions *metrics.Vec
-	mPollErrors  *metrics.Vec
-	mCheckErrors *metrics.Vec
+	mRouted        *metrics.Vec
+	mRejected      *metrics.Vec
+	mWaitSeconds   *metrics.Histogram
+	mQueued        *metrics.Vec
+	mTransitions   *metrics.Vec
+	mPollErrors    *metrics.Vec
+	mSignalsErrors *metrics.Vec
+	mCheckErrors   *metrics.Vec
 }
 
 // New builds a balancer. Call Run to start health checks and polling.
@@ -129,9 +213,30 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 		maintMaxTTL:  cfg.Maintenance.MaxTTL.D(),
 		maintMinFree: cfg.Maintenance.FreeSlots(),
 		maintWake:    make(chan struct{}),
+		answerTokens: float64(cfg.Placement.ExpectedOutputTokens),
 	}
 	if !*cfg.Affinity.Enabled {
 		b.aff = newAffinityCache(0, 0)
+	}
+	if w := cfg.Placement.Scorers; len(w) > 0 {
+		b.policy.Scorers = &ScorerWeights{
+			PrefixCache: w["prefix_cache"],
+			Queue:       w["queue"],
+			Latency:     w["latency"],
+		}
+		b.policy.AffinityMargin = cfg.Placement.AffinityMargin
+		var fwe []string
+		for _, bc := range cfg.Backends {
+			if bc.Signals == "fwe" {
+				fwe = append(fwe, bc.Name)
+			}
+		}
+		if len(fwe) > 0 {
+			b.fwe = newFweSignals(fwe)
+			b.signals = b.fwe
+		} else {
+			b.signals = newLlamaSignals()
+		}
 	}
 	for i, bc := range cfg.Backends {
 		b.backends = append(b.backends, newBackend(bc, i))
@@ -151,6 +256,7 @@ func (b *Balancer) registerMetrics(reg *metrics.Registry) {
 		[]float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600}, "reason")
 	b.mTransitions = reg.Counter("llm_router_health_transitions_total", "Backend health state changes.", "backend", "state")
 	b.mPollErrors = reg.Counter("llm_router_slots_poll_errors_total", "Failed /slots polls.", "backend")
+	b.mSignalsErrors = reg.Counter("llm_router_signals_poll_errors_total", "Failed scheduler-signals polls.", "backend")
 	b.mCheckErrors = reg.Counter("llm_router_health_check_failures_total", "Failed health checks.", "backend")
 
 	each := func(fn func(be *backend, now time.Time, emit func(float64, ...string))) func(func(float64, ...string)) {
@@ -266,6 +372,10 @@ func (b *Balancer) Run(ctx context.Context) {
 		wg.Add(2)
 		go func() { defer wg.Done(); b.healthLoop(ctx, be) }()
 		go func() { defer wg.Done(); b.pollLoop(ctx, be) }()
+		if be.cfg.Signals == "fwe" {
+			wg.Add(1)
+			go func() { defer wg.Done(); b.signalsLoop(ctx, be) }()
+		}
 	}
 	// Staleness changes the capacity picture without an event; re-run the queue now and then.
 	wg.Add(1)
@@ -308,9 +418,7 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 			if be.hyst.Healthy {
 				state = "up"
 			}
-			b.mTransitions.Inc(be.cfg.Name, state)
-			b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
-			b.dispatchLocked()
+			b.onHealthTransitionLocked(be, state)
 		}
 		b.maintHealthLocked(be, checkStarted, err == nil)
 		b.mu.Unlock()
@@ -321,6 +429,20 @@ func (b *Balancer) healthLoop(ctx context.Context, be *backend) {
 		case <-be.healthPoke:
 		}
 	}
+}
+
+// onHealthTransitionLocked handles a backend health flip: count and log it,
+// and forget everything the router believes the backend still holds — across
+// a transition its cached prefixes may have been evicted or lost with a
+// restart, so no stored signals body may earn credit until the next poll.
+func (b *Balancer) onHealthTransitionLocked(be *backend, state string) {
+	b.mTransitions.Inc(be.cfg.Name, state)
+	b.log.Warn("backend health changed", "backend", be.cfg.Name, "state", state, "error", be.lastCheckErr)
+	if b.fwe != nil {
+		b.fwe.drop(be.cfg.Name)
+	}
+	be.signalsAt = time.Time{}
+	b.dispatchLocked()
 }
 
 func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
@@ -382,6 +504,60 @@ func (b *Balancer) pollLoop(ctx context.Context, be *backend) {
 	}
 }
 
+// signalsLoop polls one fwe backend's scheduler-signals endpoint. It runs
+// beside the /slots poll with the same interval (the contract's cache state is
+// its own freshness domain and does not depend on /slots being enabled): a
+// poll that fails drops the backend's body, so the backend earns no cache
+// credit while it does not answer, and a success wakes the queue in case a
+// waiting request now fits on the credit the body reports.
+func (b *Balancer) signalsLoop(ctx context.Context, be *backend) {
+	interval := be.cfg.Capacity.PollInterval.D()
+	failures := 0
+	for {
+		body, err := be.pollSignals(ctx, b.client)
+		if ctx.Err() != nil {
+			return
+		}
+		var parsed *fwesignals.Signals
+		if err == nil {
+			// The body is parsed once here, outside the balancer lock; a body
+			// that does not parse is a failed poll.
+			parsed, err = fwesignals.Parse(body)
+		}
+		b.mu.Lock()
+		if err != nil {
+			failures++
+			b.fwe.drop(be.cfg.Name)
+			be.signalsAt = time.Time{}
+			b.mSignalsErrors.Inc(be.cfg.Name)
+			if failures == 1 {
+				b.log.Warn("signals poll failing, backend earns no fwe cache credit while it lasts",
+					"backend", be.cfg.Name, "error", err)
+			}
+		} else {
+			if failures > 0 {
+				b.log.Info("signals poll recovered", "backend", be.cfg.Name)
+			}
+			failures = 0
+			b.fwe.store(be.cfg.Name, parsed)
+			be.signalsAt = b.now()
+			b.dispatchLocked()
+		}
+		b.mu.Unlock()
+
+		wait := interval
+		if failures > 0 {
+			wait = min(interval<<min(failures, 5), 30*time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		case <-be.signalsPoke:
+		}
+	}
+}
+
 func (b *Balancer) views(now time.Time) []View {
 	vs := make([]View, len(b.backends))
 	for i, be := range b.backends {
@@ -402,9 +578,15 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 		Priority:     a.Priority,
 		Affinity:     be,
 		Exclude:      a.Exclude,
+		Chain:        a.Chain,
+		Pinnable:     a.Pinnable,
+		Unpinned:     a.Unpinned,
+		// The latency scorer caps this by the request's own output limit.
+		ExpectedOutputTokens: int(math.Round(b.answerTokens)),
 	}
 	if last > 0 {
 		r.UncachedTokens = max(a.PromptTokens-last, 0)
+		r.CachedTokens = last
 	} else {
 		r.UncachedTokens = a.PromptTokens
 	}
@@ -429,7 +611,21 @@ func (b *Balancer) decideLocked(a Ask, now time.Time) Decision {
 	if a.Passthrough {
 		return b.passthroughLocked(a)
 	}
-	return Decide(b.views(now), b.request(a, now), b.policy)
+	views := b.views(now)
+	r := b.request(a, now)
+	var sig map[string]BackendSignals
+	if b.policy.Scorers != nil {
+		sig = b.signals.Signals(views, r)
+	}
+	return Decide(views, r, b.policy, sig)
+}
+
+// RecordSample folds one finished request's measured rates into the signal
+// source's per-backend history.
+func (b *Balancer) RecordSample(backend string, s Sample) {
+	if b.signals != nil {
+		b.signals.Record(backend, s)
+	}
 }
 
 func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
@@ -448,12 +644,21 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		convKey:  a.ConversationKey,
 		tracked:  !a.Passthrough,
 		priority: a.Priority,
+		Pin:      d.Pin,
+		Pinned:   d.Pinned,
+		Credit:   d.Credit,
 	}
 	if l.tracked {
 		l.expectBusy = be.expectedBusy(now)
 		be.leases[l.id] = l
 	} else {
 		be.passthrough++
+	}
+	// A pinned grant spends its pin at once: from here until a signals body
+	// proves otherwise, the pinned slot may be taken by this request and
+	// earns nothing more.
+	if b.fwe != nil && d.Pinned {
+		b.fwe.spend(be.cfg.Name, d.Pin)
 	}
 	b.mRouted.Inc(be.cfg.Name, d.Reason)
 	return l
@@ -574,6 +779,12 @@ func (b *Balancer) release(l *Lease, served bool) {
 		l.be.passthrough--
 	}
 	b.maintDrainedLocked(l.be)
+	// A lease the engine never admitted gives its pin back: the slot it named
+	// can be chosen again at once, without waiting for a body to prove the
+	// request never took effect.
+	if b.fwe != nil && l.Pinned && l.notAdmitted {
+		b.fwe.unspend(l.Backend, l.Pin)
+	}
 	if served && l.convKey != "" {
 		b.aff.put(l.convKey, l.Backend, l.prompt, b.now())
 	}
@@ -585,19 +796,36 @@ func (b *Balancer) release(l *Lease, served bool) {
 		default:
 		}
 	}
+	// The release may have freed a pinned slot: wake the signals poll so the
+	// next decision can pin it again without waiting out the interval.
+	if l.be.cfg.Signals == "fwe" {
+		select {
+		case l.be.signalsPoke <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // ConnectFailed tells the balancer a backend refused a connection, so its next
 // health check runs at once instead of at the next interval.
 func (b *Balancer) ConnectFailed(name string) {
+	b.mu.Lock()
 	for _, be := range b.backends {
 		if be.cfg.Name == name {
+			// The backend just refused a connection: its cached state is not
+			// reachable and may be gone. The stored body describes a backend
+			// that is no longer answering, so nothing earns credit from it.
+			if b.fwe != nil {
+				b.fwe.drop(name)
+			}
+			be.signalsAt = time.Time{}
 			select {
 			case be.healthPoke <- struct{}{}:
 			default:
 			}
 		}
 	}
+	b.mu.Unlock()
 }
 
 // BackendStatus is one backend in the /status page.
@@ -619,6 +847,12 @@ type BackendStatus struct {
 	RouterInflight int        `json:"router_inflight"`
 	// Lease is the backend's maintenance lease, nil (absent) when it has none.
 	Lease *LeaseInfo `json:"lease,omitempty"`
+	// SignalsAgeMS is how long ago the backend's scheduler-signals body was
+	// last stored (null while none is held: not polled yet, or the poll is
+	// failing and the stale body was dropped). A pointer rather than a plain
+	// integer so a body younger than a millisecond still reads as 0 instead
+	// of disappearing.
+	SignalsAgeMS *int64 `json:"signals_age_ms"`
 }
 
 // Status is the /status page.
@@ -627,6 +861,9 @@ type Status struct {
 	QueuePriority   int             `json:"queue_priority"`
 	QueueNormal     int             `json:"queue_normal"`
 	AffinityEntries int             `json:"affinity_entries"`
+	// ExpectedOutputTokens is the answer length the latency scorer currently
+	// expects, in tokens, before a request's own cap applies.
+	ExpectedOutputTokens int `json:"expected_output_tokens"`
 }
 
 // Status returns a snapshot of the router state.
@@ -663,6 +900,10 @@ func (b *Balancer) Status() Status {
 			li := be.leaseInfo()
 			bs.Lease = &li
 		}
+		if !be.signalsAt.IsZero() {
+			age := now.Sub(be.signalsAt).Milliseconds()
+			bs.SignalsAgeMS = &age
+		}
 		s.Backends = append(s.Backends, bs)
 	}
 	for _, w := range b.waiters {
@@ -673,5 +914,6 @@ func (b *Balancer) Status() Status {
 		}
 	}
 	s.AffinityEntries = b.aff.len()
+	s.ExpectedOutputTokens = int(math.Round(b.answerTokens))
 	return s
 }

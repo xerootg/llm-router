@@ -2,7 +2,11 @@
 
 package balancer
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/xerootg/llm-router/internal/fwesignals"
+)
 
 const (
 	k200 = 200_000
@@ -144,7 +148,7 @@ func TestDecide(t *testing.T) {
 			if tc.pol != nil {
 				p = *tc.pol
 			}
-			d := Decide(tc.views, tc.req, p)
+			d := Decide(tc.views, tc.req, p, nil)
 			if d.Action != tc.action || d.Backend != tc.pick || d.Reason != tc.reason {
 				t.Fatalf("got %v %q %q, want %v %q %q", d.Action, d.Backend, d.Reason, tc.action, tc.pick, tc.reason)
 			}
@@ -193,8 +197,189 @@ func TestDecideLongPromptPrefersAffinityFastBackend(t *testing.T) {
 	first := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, FastPrefill: true}
 	second := View{Name: "small", Healthy: true, Free: []int{m1, k200}, Reserve: 1, MaxCtx: m1, FastPrefill: true}
 	d := Decide([]View{first, second}, Request{PromptTokens: 100_000, NeedTokens: 110_000, Affinity: "small", UncachedTokens: 90_000},
-		Policy{RejectSlack: 1.25, LongPromptTokens: 16_000})
+		Policy{RejectSlack: 1.25, LongPromptTokens: 16_000}, nil)
 	if d.Action != Route || d.Backend != "small" || d.Reason != ReasonLongPrompt {
 		t.Fatalf("got %v %q %q, want route small/long_prompt", d.Action, d.Backend, d.Reason)
+	}
+}
+
+func TestDecideScored(t *testing.T) {
+	// The weighted placement path: filter by capacity, score, pick. The
+	// affinity safeguard reports its wins as affinity, everything else as
+	// scored.
+	big := func(free int) View {
+		return View{Name: "big", Healthy: true, Free: slots(free, m1), Reserve: 1, MaxCtx: m1}
+	}
+	small := func(free ...int) View {
+		return View{Name: "small", Healthy: true, Free: free, Reserve: 1, MaxCtx: m1}
+	}
+	down := func(v View) View { v.Healthy = false; return v }
+	sc := &ScorerWeights{PrefixCache: 1, Queue: 1, Latency: 1}
+	tests := []struct {
+		name   string
+		views  []View
+		req    Request
+		sig    map[string]BackendSignals
+		action Action
+		pick   string
+		reason string
+	}{
+		{
+			// The affinity backend holds the whole prompt in cache and still
+			// has room: kept, and reported as an affinity win.
+			name:   "affinity best: affinity reason",
+			views:  []View{big(5), small(m1)},
+			req:    Request{PromptTokens: 10_000, NeedTokens: 12_000, Affinity: "big", CachedTokens: 10_000},
+			sig:    map[string]BackendSignals{"big": {CachedPrefix: 10_000, FreeSlots: 4, BusySlots: 1}, "small": {FreeSlots: 1, BusySlots: 1}},
+			action: Route, pick: "big", reason: ReasonAffinity,
+		},
+		{
+			// No affinity entry: the best score wins as a scored decision.
+			name:   "no affinity: best score wins",
+			views:  []View{big(5), small(m1)},
+			req:    Request{PromptTokens: 10_000, NeedTokens: 12_000},
+			sig:    map[string]BackendSignals{"big": {FreeSlots: 4, BusySlots: 1}, "small": {FreeSlots: 1, BusySlots: 1}},
+			action: Route, pick: "big", reason: ReasonScored,
+		},
+		{
+			// Both backends are at max_busy_slots: the scoring path has no
+			// candidates and stands down, and the conversation still goes to
+			// its own backend, which has a free slot, exactly as without
+			// scorers.
+			name: "nothing fits: affinity with room still wins",
+			views: []View{
+				{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, BusySlots: 1, MaxBusySlots: 1},
+				{Name: "small", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1, BusySlots: 2, MaxBusySlots: 2},
+			},
+			req:    Request{PromptTokens: 1000, NeedTokens: 9000, Affinity: "big", CachedTokens: 1000},
+			sig:    map[string]BackendSignals{"big": {FreeSlots: 4, BusySlots: 1}, "small": {FreeSlots: 0, BusySlots: 2}},
+			action: Route, pick: "big", reason: ReasonAffinity,
+		},
+		{
+			// Nothing fits and no affinity: queue, as without scorers.
+			name: "nothing fits: queue",
+			views: []View{
+				{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, BusySlots: 1, MaxBusySlots: 1},
+				{Name: "small", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1, BusySlots: 2, MaxBusySlots: 2},
+			},
+			req:    Request{PromptTokens: 1000, NeedTokens: 9000},
+			sig:    map[string]BackendSignals{"big": {FreeSlots: 4, BusySlots: 1}, "small": {FreeSlots: 0, BusySlots: 2}},
+			action: Queue, pick: "", reason: ReasonAllBusy,
+		},
+		{
+			// A downed backend is filtered before scoring.
+			name:   "down backend not scored",
+			views:  []View{down(big(5)), small(m1, m1)},
+			req:    Request{PromptTokens: 10_000, NeedTokens: 12_000},
+			sig:    map[string]BackendSignals{"big": {FreeSlots: 4, BusySlots: 1}, "small": {FreeSlots: 1, BusySlots: 1}},
+			action: Route, pick: "small", reason: ReasonScored,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Policy{RejectSlack: 1.25, AllowDowngrade: true, Scorers: sc, AffinityMargin: 0.05}
+			d := Decide(tc.views, tc.req, p, tc.sig)
+			if d.Action != tc.action || d.Backend != tc.pick || d.Reason != tc.reason {
+				t.Fatalf("got %v %q %q, want %v %q %q", d.Action, d.Backend, d.Reason, tc.action, tc.pick, tc.reason)
+			}
+		})
+	}
+}
+
+// Every route carries the chosen backend's pin, pinned flag and credit,
+// whichever rule chose it, so the grant spends what the decision counted on;
+// a decision that is not a route, or a backend with no pin, carries none.
+func TestDecideEveryRouteCarriesPin(t *testing.T) {
+	sc := &ScorerWeights{Queue: 1, Latency: 1}
+	open := func(name string) View {
+		return View{Name: name, Healthy: true, Free: slots(4, m1), Reserve: 1, MaxCtx: m1}
+	}
+	capped := func(name string) View {
+		v := open(name)
+		v.BusySlots, v.MaxBusySlots = 1, 1
+		return v
+	}
+	pin := fwesignals.Pin{Instance: testInstance, ID: 3, Epoch: 7}
+	sig := map[string]BackendSignals{
+		"first":  {CachedPrefix: 500, Pin: pin, Pinned: true, FreeSlots: 3, BusySlots: 1},
+		"second": {FreeSlots: 3, BusySlots: 1},
+	}
+	tests := []struct {
+		name   string
+		views  []View
+		req    Request
+		reason string
+		pinned bool
+		credit int
+	}{
+		{
+			name:   "priority",
+			views:  []View{open("first"), open("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
+			reason: ReasonPriority, pinned: true, credit: 500,
+		},
+		{
+			name:   "scored",
+			views:  []View{open("first"), open("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000},
+			reason: ReasonScored, pinned: true, credit: 500,
+		},
+		{
+			// Nothing fits a new conversation; the affinity rule outside the
+			// scored path still routes it to its own backend.
+			name:   "affinity outside the scored path",
+			views:  []View{capped("first"), capped("second")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Affinity: "first"},
+			reason: ReasonAffinity, pinned: true, credit: 500,
+		},
+		{
+			name:   "backend without a pin",
+			views:  []View{open("second"), open("first")},
+			req:    Request{PromptTokens: 1000, NeedTokens: 2000, Priority: true},
+			reason: ReasonPriority,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Policy{RejectSlack: 1.25, AllowDowngrade: true, Scorers: sc, AffinityMargin: 0.05}
+			d := Decide(tc.views, tc.req, p, sig)
+			if d.Action != Route || d.Reason != tc.reason || d.Pinned != tc.pinned || d.Credit != tc.credit {
+				t.Fatalf("got %v %q pinned %v credit %d, want route %q pinned %v credit %d", d.Action, d.Reason, d.Pinned, d.Credit, tc.reason, tc.pinned, tc.credit)
+			}
+			if tc.pinned && d.Pin != pin {
+				t.Fatalf("pin %v, want %v", d.Pin, pin)
+			}
+		})
+	}
+	queued := Decide([]View{capped("first"), capped("second")}, Request{PromptTokens: 1000, NeedTokens: 2000},
+		Policy{RejectSlack: 1.25, Scorers: sc}, sig)
+	if queued.Action != Queue || queued.Pinned {
+		t.Fatalf("queued decision = %v pinned %v, want queue on no pin", queued.Action, queued.Pinned)
+	}
+}
+
+func TestDecideNilSignalsKeepsPreferenceOrder(t *testing.T) {
+	// With scorers configured but no signals map (a source that returned
+	// nothing), the decision is the plain preference-order pick.
+	big := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1}
+	small := View{Name: "small", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1}
+	p := Policy{RejectSlack: 1.25, Scorers: &ScorerWeights{Queue: 1}}
+	d := Decide([]View{big, small}, Request{PromptTokens: 1000, NeedTokens: 9000}, p, nil)
+	if d.Action != Route || d.Backend != "big" || d.Reason != ReasonPreferred {
+		t.Fatalf("got %v %q %q, want route big/preferred", d.Action, d.Backend, d.Reason)
+	}
+}
+
+func TestDecideScorersSkipLongPromptRule(t *testing.T) {
+	// In scoring mode the fast-prefill rule is replaced by the latency
+	// scorer: a long prompt goes where the predicted time is shortest.
+	big := View{Name: "big", Healthy: true, Free: slots(5, m1), Reserve: 1, MaxCtx: m1, FastPrefill: true}
+	small := View{Name: "small", Healthy: true, Free: slots(2, m1), Reserve: 1, MaxCtx: m1}
+	req := Request{PromptTokens: 100_000, NeedTokens: 110_000, UncachedTokens: 100_000}
+	sig := map[string]BackendSignals{"big": {PrefillTokS: 100, DecodeTokS: 10}, "small": {PrefillTokS: 10_000, DecodeTokS: 5_000}}
+	p := Policy{RejectSlack: 1.25, LongPromptTokens: 16_000, Scorers: &ScorerWeights{Latency: 1}}
+	d := Decide([]View{big, small}, req, p, sig)
+	if d.Action != Route || d.Backend != "small" || d.Reason != ReasonScored {
+		t.Fatalf("got %v %q %q, want route small/scored", d.Action, d.Backend, d.Reason)
 	}
 }

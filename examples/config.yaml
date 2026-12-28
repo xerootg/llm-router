@@ -50,9 +50,58 @@ affinity:
 # fast_prefill while that one has a fitting free slot (reason long_prompt) —
 # even against affinity, since moving the conversation re-reads its prompt once
 # at the fast backend and its cache is there afterwards. Small continuations
-# keep their cache affinity. No fast_prefill flag anywhere: no effect.
+# keep their cache affinity. No fast_prefill flag anywhere: no effect. With
+# placement.scorers configured (below) this rule is off: the latency scorer
+# replaces it.
 long_prompt:
   tokens: 16000
+
+# Weighted placement (off by default, so commented out here): with scorers
+# configured, a non-priority request is placed by scoring the backends that
+# can hold it now and picking the best score (reason scored), instead of the
+# plain preference-order pick. Each scorer contributes a 0..1 score weighted
+# by its weight; a scorer with no signal for a backend contributes 0 while its
+# weight still divides. For the latency scorer that means a backend whose
+# rates are not both measured scores 0 there, and on an exact tie of the total
+# score a measured backend beats an unmeasured one in any order. With scorers
+# on, the long_prompt rule above is replaced by the latency scorer. The
+# conversation's affinity backend is kept unless a rival scores better by more
+# than affinity_margin (default 0.05; an affinity win still reports reason
+# affinity). Comment the whole section out again to turn scoring off.
+#
+#   prefix_cache — how much of this request's prompt the backend's cache
+#     plausibly holds (from prompt-cache affinity, or from the engine itself
+#     on a backend with signals: fwe)
+#   queue       — free slots against busy ones
+#   latency     — predicted seconds to a finished answer of the expected
+#     length, from the prefill and decode rates the router has observed at
+#     that backend (engine-measured on a backend with signals: fwe, otherwise
+#     the router's own timings). Each backend prefills only what its own
+#     cache does not hold, so latency already counts the cache: prefix_cache
+#     and latency cannot both be weighted (the router refuses to start).
+#
+# The weights below use latency for the cache and queue for load. queue
+# weighs more than latency so that a backend with no measured rates yet (its
+# latency score is 0 until it is measured) can still win its first requests:
+# one extra free slot is not enough for that, a mostly idle backend against
+# mostly busy measured ones is.
+#
+# expected_output_tokens seeds the answer length latency predicts with
+# (default 512): the router then follows the length of the answers it
+# streams back, in tokens, from the count the backend reports in its stream
+# (usage.completion_tokens, else timings.predicted_n). A stream without either,
+# and a non-streamed answer, teaches it nothing. A request's own max_tokens
+# (or estimate.default_max_tokens) caps it.
+# placement:
+#   scorers:
+#     queue: 2
+#     latency: 1
+#   affinity_margin: 0.05
+#   expected_output_tokens: 512
+#   # signals_salt_env: FWE_SIGNALS_SALT  # example: env var with the fleet-wide
+#   #   salt shared with the engines' signal publishing; requests are chained
+#   #   with a salted hash so signals only match within one fleet. If set it
+#   #   must resolve to a non-blank value; unset = unsalted.
 
 timeouts:
   connect: 5s
@@ -83,7 +132,11 @@ backends:
   - name: large              # example: the higher-quality model, preferred
     url: http://backend-a.example:8080
     reserve_slots: 1         # slots kept free for priority clients
-    fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt)
+    fast_prefill: true       # long-prompt requests prefer this backend (see long_prompt);
+                             # no effect with placement.scorers (latency compares measured rates)
+    # signals: fwe             # poll GET /fwe/v1/signals (fwe scheduler-signals contract,
+                             # schema 5) for real cache credit, slot pins and engine-measured rates;
+                             # needs placement.scorers. Poll interval = capacity.poll_interval
     # max_busy_slots: 2        # optional: no new conversation here once 2 slots are busy (a prompt being
                              # read or an answer being generated); the next backend with room gets it, else
                              # the request waits. A conversation already here continues here. Default 0: off.

@@ -169,11 +169,14 @@ func (r *Registry) Write(w io.Writer) error {
 	r.mu.Unlock()
 	var b strings.Builder
 	for _, f := range fams {
-		typ := "counter"
-		if f.kind == gauge {
+		var typ string
+		switch f.kind {
+		case gauge:
 			typ = "gauge"
-		} else if f.kind == histogram {
+		case histogram:
 			typ = "histogram"
+		default:
+			typ = "counter"
 		}
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", f.name, f.help, f.name, typ)
 		type series struct {

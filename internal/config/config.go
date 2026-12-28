@@ -67,6 +67,7 @@ type Config struct {
 	Queue       Queue       `yaml:"queue"`
 	Affinity    Affinity    `yaml:"affinity"`
 	LongPrompt  LongPrompt  `yaml:"long_prompt"`
+	Placement   Placement   `yaml:"placement"`
 	Maintenance Maintenance `yaml:"maintenance"`
 	Timeouts    Timeouts    `yaml:"timeouts"`
 	Shutdown    Shutdown    `yaml:"shutdown"`
@@ -131,8 +132,73 @@ type LongPrompt struct {
 	// cache affinity does not cover; see affinity) at which a non-priority
 	// request prefers a fast_prefill backend that has a free slot. The default
 	// is 16000. The rule only fires when some backend sets fast_prefill; remove
-	// those flags (or raise this) to turn it off.
+	// those flags (or raise this) to turn it off. With placement.scorers
+	// configured the rule is off: the latency scorer replaces it.
 	Tokens int `yaml:"tokens"`
+}
+
+// defaultExpectedOutputTokens seeds the expected answer length before the
+// router has streamed any answer back. It is a judgement, not a measurement:
+// a few paragraphs of prose or a short code edit, far below the output caps
+// clients usually send, so the first predictions are dominated by the prompt
+// work the backends differ in rather than by a cap no answer reaches. The
+// average replaces it as answers are observed.
+const defaultExpectedOutputTokens = 512
+
+// Placement configures how a non-priority request is placed once the backends
+// that can hold it are known: the candidate set is filtered by capacity, each
+// candidate is scored with weighted scorers, and the best score wins. An empty
+// Placement keeps the plain preference-order pick (the first backend with
+// room), and with it the exact routing behaviour this router has always had.
+type Placement struct {
+	// Scorers maps scorer name to weight. All weights must be positive; the
+	// score is the weighted average over the configured scorers. Known scorers:
+	//
+	//   prefix_cache — how much of this request's prompt the backend's prompt
+	//     cache plausibly holds already (from prompt-cache affinity, or from
+	//     the engine's own report on a backend with signals: fwe).
+	//   queue — the backend's live capacity picture: free slots against busy
+	//     ones.
+	//   latency — the predicted seconds to a finished answer of the expected
+	//     length (see ExpectedOutputTokens), from the prefill and decode rates
+	//     the router has observed at that backend. Each backend is predicted
+	//     to prefill only the prompt its own cache does not hold, so the
+	//     latency scorer already counts the cache: prefix_cache and latency
+	//     must not both be weighted. The score is relative to the decision's
+	//     candidates: the fastest candidate scores 1 and one predicted to take
+	//     ten times longer scores 0.1. A candidate without both rates
+	//     measured scores 0 (with no measured candidate, every candidate
+	//     scores 0), and on an exact tie of the total score a measured
+	//     candidate beats an unmeasured one whatever the configured order.
+	Scorers map[string]float64 `yaml:"scorers"`
+	// AffinityMargin is how much better a non-affinity candidate's score must
+	// be (as a fraction of the full score range) before a request leaves the
+	// backend whose cache holds its conversation prefix. The default is 0.05;
+	// 0 (or omitting the field) keeps that default, so use a small positive
+	// value such as 0.001 to move on almost any better score. Only read when
+	// scorers are configured.
+	AffinityMargin float64 `yaml:"affinity_margin"`
+	// ExpectedOutputTokens seeds the router-wide average answer length the
+	// latency scorer predicts with (default 512; 0 or omitting the field keeps
+	// that default). The average follows the
+	// answers the router streams back, in tokens: each successful
+	// text/event-stream answer counts the token count its backend reports
+	// in its chunks, usage.completion_tokens or timings.predicted_n. An
+	// answer that reports neither teaches it nothing, and so do non-streamed
+	// answers. A request's expected length is this average capped by its own
+	// output limit (max_tokens, or estimate.default_max_tokens when it sets
+	// none). Only the latency scorer uses it.
+	ExpectedOutputTokens int `yaml:"expected_output_tokens"`
+	// SignalsSaltEnv names the environment variable holding the fleet salt for
+	// the fwe signal source (§Fleet salt of the scheduler-signals contract).
+	// If the field is set, the variable must resolve to a non-blank value
+	// after trimming (the router refuses to start otherwise), because a router
+	// that salts differently from the servers would match no cache ever.
+	// Leave the field unset for unsalted fleets: a fleet with no salt is
+	// valid, and its chains are computed unkeyed.
+	SignalsSaltEnv string `yaml:"signals_salt_env"`
+	// SignalsSalt is the trimmed fleet salt, resolved from SignalsSaltEnv.
+	SignalsSalt string `yaml:"-"`
 }
 
 // Timeouts for the proxy.
@@ -210,7 +276,8 @@ type Backend struct {
 	APIKeyEnv string `yaml:"api_key_env"`
 	// FastPrefill marks a backend with a much higher prompt throughput than the
 	// others: requests with a large uncached prompt prefer it while it has a
-	// free slot (see long_prompt).
+	// free slot (see long_prompt). It has no effect with placement.scorers
+	// configured: the latency scorer then compares measured prefill rates.
 	FastPrefill bool `yaml:"fast_prefill"`
 	// MaxBusySlots is the number of busy slots (a prompt being read or an
 	// answer being generated) at which the router stops starting new
@@ -218,9 +285,17 @@ type Backend struct {
 	// down the list that has room, or waits. 0, the default, leaves that to
 	// the free slots. A conversation already there keeps its place, and
 	// priority clients are never held back.
-	MaxBusySlots int      `yaml:"max_busy_slots"`
-	Health       Health   `yaml:"health"`
-	Capacity     Capacity `yaml:"capacity"`
+	MaxBusySlots int `yaml:"max_busy_slots"`
+	// Signals selects the scheduler-signals source this backend publishes:
+	// "fwe" polls GET /fwe/v1/signals (the fwe engine's contract, schema
+	// version 5) for prompt-cache prefixes, slot pins and measured rates.
+	// Empty, the default, means the backend publishes no signals and the
+	// router estimates them as it does without the contract. A backend that
+	// cannot answer the signals request earns no cache credit from it and is
+	// never sent a pin: the router falls back to its own estimates for it.
+	Signals  string   `yaml:"signals"`
+	Health   Health   `yaml:"health"`
+	Capacity Capacity `yaml:"capacity"`
 
 	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
 	APIKey string `yaml:"-"`
@@ -359,6 +434,16 @@ func (c *Config) applyDefaults() {
 	if c.LongPrompt.Tokens == 0 {
 		c.LongPrompt.Tokens = 16000
 	}
+	if c.Placement.Scorers != nil && len(c.Placement.Scorers) == 0 {
+		// An explicitly empty scorers map means the same as an absent section.
+		c.Placement.Scorers = nil
+	}
+	if c.Placement.Scorers != nil && c.Placement.AffinityMargin == 0 {
+		c.Placement.AffinityMargin = 0.05
+	}
+	if c.Placement.ExpectedOutputTokens == 0 {
+		c.Placement.ExpectedOutputTokens = defaultExpectedOutputTokens
+	}
 	if c.Maintenance.MaxTTL == 0 {
 		c.Maintenance.MaxTTL = Duration(4 * time.Hour)
 	}
@@ -485,6 +570,39 @@ func (c *Config) validate() error {
 	if c.LongPrompt.Tokens < 0 {
 		errs = append(errs, errors.New("long_prompt.tokens must be >= 0"))
 	}
+	known := map[string]bool{"prefix_cache": true, "queue": true, "latency": true}
+	for name, w := range c.Placement.Scorers {
+		if !known[name] {
+			errs = append(errs, fmt.Errorf("placement.scorers: unknown scorer %q (known: prefix_cache, queue, latency)", name))
+		}
+		if w <= 0 {
+			errs = append(errs, fmt.Errorf("placement.scorers: weight for %q must be > 0", name))
+		}
+	}
+	if c.Placement.AffinityMargin < 0 || c.Placement.AffinityMargin > 1 {
+		errs = append(errs, errors.New("placement.affinity_margin must be in [0, 1]"))
+	}
+	if c.Placement.Scorers["prefix_cache"] > 0 && c.Placement.Scorers["latency"] > 0 {
+		errs = append(errs, errors.New("placement.scorers: prefix_cache and latency must not both be weighted: "+
+			"the latency scorer already counts each backend's cached prefix as prefill time saved, "+
+			"so weighting prefix_cache as well counts the same cache twice; drop prefix_cache, or drop latency"))
+	}
+	if c.Placement.ExpectedOutputTokens < 0 {
+		errs = append(errs, errors.New("placement.expected_output_tokens must be >= 0"))
+	}
+	wantScorers := false
+	for i := range c.Backends {
+		switch c.Backends[i].Signals {
+		case "":
+		case "fwe":
+			wantScorers = true
+		default:
+			errs = append(errs, fmt.Errorf("backends[%d] %q: signals must be \"fwe\" or empty", i, c.Backends[i].Name))
+		}
+	}
+	if wantScorers && len(c.Placement.Scorers) == 0 {
+		errs = append(errs, errors.New(`a backend with signals: fwe needs placement.scorers: the signals feed the scorers and nothing else`))
+	}
 	if c.Maintenance.MaxTTL < 0 {
 		errs = append(errs, errors.New("maintenance.max_ttl must not be negative"))
 	}
@@ -520,6 +638,13 @@ func (c *Config) resolve(getenv func(string) string) error {
 				return fmt.Errorf("backend %q: environment variable %s is empty", b.Name, b.APIKeyEnv)
 			}
 		}
+	}
+	if c.Placement.SignalsSaltEnv != "" {
+		salt := strings.TrimSpace(getenv(c.Placement.SignalsSaltEnv))
+		if salt == "" {
+			return fmt.Errorf("signals_salt_env: environment variable %s is empty", c.Placement.SignalsSaltEnv)
+		}
+		c.Placement.SignalsSalt = salt
 	}
 	return nil
 }

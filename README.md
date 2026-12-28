@@ -34,7 +34,8 @@ size and quality and sends each request to the best backend that can take it **n
   affinity, because a big prompt read at a slow backend costs more than re-reading it once at the fast
   one. Small continuations keep their cache affinity. The `long_prompt` rule passes over a
   `fast_prefill` backend at its `max_busy_slots`, like one without a free slot (a long prompt whose
-  conversation sits there still goes there, by affinity).
+  conversation sits there still goes there, by affinity). With `placement.scorers` configured the
+  latency scorer replaces this rule.
 - **Queue instead of errors.** When nothing has room, or every backend is at its `max_busy_slots`, a
   new conversation waits (bounded, priority first, then FIFO, up to an hour by default) and is placed
   as soon as a slot frees or a stream ends. A conversation whose own backend has room goes there.
@@ -120,17 +121,147 @@ Adding a machine is one more entry under `backends`.
 2. Prompt estimate > largest slot of every backend x `reject_slack`: `413`.
 3. Priority key: the first healthy backend whose largest slot holds the prompt.
 4. Uncached prompt estimate at/above `long_prompt.tokens`: a fitting `fast_prefill` backend wins
-   (`long_prompt`), affinity included.
-5. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
+   (`long_prompt`), affinity included. With `placement.scorers` configured this rule is replaced by
+   the latency scorer (see below), and the `fast_prefill` flags have no effect on scored placement.
+5. With `placement.scorers` configured: every backend that "fits" (see 6) is scored with the
+   weighted scorers and the best score wins (`scored`). The conversation's affinity backend is kept
+   unless a rival scores better by more than `placement.affinity_margin` (an affinity win still
+   reports `affinity`). When nothing fits, the rules below decide unchanged.
+6. Otherwise a backend "fits" when it has more free slots than `reserve_slots`, one of them large enough,
    the router's own `max_inflight` (if set) is not reached, and it is not at its `max_busy_slots` (if
    set). Affinity backend first if it has room, at `max_busy_slots` or not (with `allow_downgrade:
    false` only if it is not worse than the best fit, or when nothing fits), then the first fitting
    backend in order.
-6. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
+7. Nothing fits and the request has no backend of its own: wait in the queue; `503` with
    `Retry-After` when the queue is full or the wait times out.
 
 Every response carries `X-LLM-Router-Backend` and `X-LLM-Router-Reason` (`preferred`, `spill`,
-`failover`, `priority`, `affinity`, `long_prompt`, `passthrough`) unless `response_headers: false`.
+`failover`, `priority`, `affinity`, `long_prompt`, `scored`, `passthrough`) unless `response_headers: false`.
+
+### Placement scorers
+
+Without a `placement` section the router keeps its plain preference-order pick. With
+`placement.scorers` configured, a non-priority request is placed by scoring: each backend that can
+hold the request now gets a 0..1 score per configured scorer, weighted by its configured weight and
+averaged over the total weight. A scorer that has no signal for a backend contributes 0, but its
+weight still divides, so scores stay comparable between backends the router knows different amounts
+about. Known scorers:
+
+- `prefix_cache` — how much of this request's prompt the backend's prompt cache plausibly holds
+  already. llama-server publishes no cache state, so this comes from prompt-cache affinity: the
+  backend that served the conversation last is credited with its last request's prompt estimate,
+  everything else with 0. A backend with `signals: fwe` (below) is credited from the engine's own
+  report instead.
+- `queue` — the live capacity picture: free slots against busy ones.
+- `latency` — the predicted seconds to a finished answer of the expected length, from the prefill
+  and decode rates the router has observed at that backend (an EWMA over its own measurements of
+  the responses it served there: prefill from the time to the first response byte, decode from the
+  streamed events); a backend with `signals: fwe` reports engine-measured rates instead while its
+  signals body is usable, and the router does not mix in its own samples there. Each backend is
+  predicted to prefill only the
+  prompt its own cache does not hold (the same cache `prefix_cache` would weigh), and to decode the
+  expected answer length: a router-wide average of the answers it has streamed back, seeded from
+  `placement.expected_output_tokens` (default 512) and capped by the request's own `max_tokens` (or
+  `estimate.default_max_tokens`). The average is in tokens, the unit of both decode rates: each
+  streamed answer adds the token count its backend reports in its stream, `usage.completion_tokens`
+  (sent when the request asks for `stream_options.include_usage`) or else `timings.predicted_n`
+  (llama-server's final chunk; an fwe engine's on the final chunk by default). A
+  stream that reports neither teaches the average nothing, and so does an answer that does not
+  stream. Event counts are not used: an engine that holds a tool call back streams it as a few
+  events. The score is relative to the
+  candidates of the decision: the fastest candidate scores 1 and one predicted to take ten times
+  longer scores 0.1, so the ratio of two predictions keeps its weight at every scale (a small
+  difference in seconds on a small request weighs as much as a large one on a large request). A
+  backend without both rates measured — never measured, or a signals body that failed to arrive —
+  scores 0 on latency, and on an exact tie of
+  the total score a measured backend beats an unmeasured one whatever the configured order. An
+  unmeasured backend can win only through the other scorers: the `queue` term is below 1, so it can
+  outweigh a measured rival's latency score only when `queue` weighs more than `latency`. When no
+  candidate is measured, the scorer contributes nothing and the other scorers decide.
+
+`latency` already counts each backend's cache as prefill time saved, so `prefix_cache` and `latency`
+must not both be weighted: the router refuses such a config at load time. Weighting `prefix_cache`
+on top would count the same cache twice and keep a conversation on a much slower backend for a few
+percent of cached prompt. With rates to measure, weight `queue` and `latency` (the example uses
+`queue: 2, latency: 1`, so that a backend with no measured rates yet still gets requests when it is
+mostly idle and the measured ones are mostly busy); `prefix_cache` is for a fleet that does not
+weight `latency`.
+
+`placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
+leaves the backend whose cache holds its conversation prefix.
+
+### fwe signals (`signals: fwe`)
+
+A backend with `signals: fwe` polls `GET /fwe/v1/signals` (the fwe scheduler-signals contract,
+schema version 5) every `capacity.poll_interval`. The engine publishes an instance id (a new value
+every time its process restarts) and, per slot, an epoch (which advances each time the slot is
+admitted to), the hash chain of the conversation it holds and how many of its prompt tokens are
+cache-resident. The router hashes the request body the same way (BLAKE3 over the RFC 8785 canonical
+JSON of the parsed messages and tools, seeded by the thinking-control and generation-prompt
+settings), so a chain match is
+the engine's own report that it still holds those tokens. Credit is only given when a slot's whole
+published hash sequence is a prefix of the request's chain, the slot reports
+`reuse: full_resident_prefix`, and the slot is idle and unspent, never more than the slot's
+`cached_tokens`. A draining engine (or one that does not say whether it drains), a body without a
+16-digit lower-case hex instance id, a `schema_version` other than the literal `5` (`5.0` and `5e0`
+included), a body that is not valid UTF-8, escapes half of a surrogate pair, repeats a key, or
+carries a known key with the wrong type (the last four are dropped like a failed poll), a request
+with thinking preservation off, a non-boolean non-null `add_generation_prompt`, and a non-canonical
+number in the request text (which leave the request without a chain) earn nothing; fields the
+router does not know are skipped. The same body
+supplies engine-measured prefill and decode rates for the `latency` scorer.
+
+A body describes the engine as its poll saw it, and the router keeps sending requests in between.
+The router closes that gap with the engine's own admission contract: a request sent with a pin
+takes its slot at admission, so every pin is recorded as spent the moment it is granted, and a slot
+that is spent earns nothing until a body shows the pin took effect or can no longer take effect:
+
+- A body polled after the grant that still shows the slot idle at the pinned epoch proves nothing
+  (the engine may not have admitted the request yet); the pin stays spent.
+- A body that shows the slot at a different epoch, or gone, means the engine moved that slot past
+  the pin: the pin cannot take effect any more, and the entry is dropped.
+- A body from a different instance means the process restarted; every spent pin of that backend is
+  dropped with it.
+- A lease released without the engine ever admitting its request (a connection error, any `4xx`
+  refusal other than a 409 slot conflict, a 503, a body the proxy cannot attach the pin to) gives
+  its pin back at once, so the slot can be chosen again without waiting for a poll.
+
+A completion request sent without credit is also pinned — to an unspent idle slot chosen to lose
+the least (nothing resident first, then the fewest cached tokens, then the oldest admission, then
+the lowest id) — so a new conversation spends only the slot it takes instead of making every slot's
+credit wait for it. When every idle slot is already spent, the request is sent unpinned with no credit. A
+request the engine refuses with a 409 naming a slot conflict is retried on the same backend, up to
+two conflicts, skipping the refused pair (which stays spent) so another unspent idle slot is pinned
+when one remains; after two conflicts the request is sent unpinned and uncredited — it still takes
+a slot at the engine's own choice. `llm_router_fwe_slot_conflicts_total` counts the conflicts, by
+backend and the engine's error code (unknown codes record as `other`). A finished streamed pinned
+request whose chunks report `timings.cache_n` below the prompt tokens the router credited is
+counted by `llm_router_fwe_credit_overcount_total` (non-streamed answers are not parsed): any
+positive count means the router counted on a slot that did not pay out.
+
+Pins ride only on the endpoints the contract defines `fwe_slot` for, `POST /v1/chat/completions`
+and `POST /v1/completions`: any other slot path (embeddings, rerank) is still placed by the
+engine's rates, but earns no cache credit and sends no `fwe_slot`, so a stream of such requests
+cannot spend the backend's slots. Every `4xx` refusal other than a 409 slot conflict — a 401, a
+404 for a path the engine does not serve, a 413 — plus a 503, a connection error, and a body the
+proxy cannot attach the pin to, give the pin back at once: each happens before the engine would
+run the request, so the slot the pin named was never taken.
+
+While the signals poll fails, the backend's stored signals body and spent pins are dropped until
+the next successful poll; the same drop happens when the backend's health changes or a request to
+it fails to connect, because a restarted process holds no cache and a failing one cannot be
+trusted. An fwe backend without a usable schema 5 body (poll failing, not polled yet, or publishing
+an older schema) is treated like a llama-server backend: the router falls back to its own affinity
+estimate and observed rates for it and never sends it a pin. `signals_age_ms` in `/status` shows
+how old the last successful poll is (fwe backends only).
+
+`placement.signals_salt_env` optionally names an env var holding a fleet-wide salt shared with the
+engines' signal publishing; with it set, request chains are hashed with that salt keyed, matching
+engines configured with the same salt. If the field is set, the env var must resolve to a
+non-blank value (the router refuses to start otherwise), because a router that salts differently
+from the servers would match no cache ever; a fleet that leaves the field unset chains unsalted.
+Every backend with `signals: fwe` requires `placement.scorers` to be configured — the signals
+feed the scorers and nothing else.
 
 ## Admin port
 
@@ -139,7 +270,7 @@ Served on `admin_listen` (default `:9090`), separate from the proxy port; keep i
 | path | |
 |---|---|
 | `/metrics` | Prometheus metrics |
-| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries |
+| `/status` | JSON: per-backend health, check counts, capacity mode, slots, free slots, busy slots and `max_busy_slots`, in-flight, maintenance lease, queue, affinity entries, `signals_age_ms` for `signals: fwe` backends, `expected_output_tokens` (the answer length, in tokens, the latency scorer expects now) |
 | `/healthz` | liveness |
 | `/readyz` | readiness; fails while draining |
 | `POST /lease/take` | take (or extend) a maintenance lease: `{"backend","holder","reason","ttl","force","wait"}` |
@@ -159,6 +290,8 @@ Metrics include `llm_router_backend_up`, `llm_router_backend_free_slots`, `llm_r
 `llm_router_rejected_total{reason}`,
 `llm_router_responses_total{backend,code}`, `llm_router_upstream_errors_total{backend,kind}`,
 `llm_router_connect_retries_total`, `llm_router_health_transitions_total`,
+`llm_router_fwe_slot_conflicts_total{backend,code}`,
+`llm_router_fwe_credit_overcount_total{backend}`,
 `llm_router_ttft_seconds` (histogram by backend; time to the first response byte — the time to first
 token on llama-server, queue wait included), `llm_router_queue_wait_seconds` (histogram by queue reason;
 the time a queued request waited for a slot), `llm_router_decode_tokens_per_second` (histogram by

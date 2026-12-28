@@ -23,6 +23,7 @@ import (
 	"github.com/xerootg/llm-router/internal/balancer"
 	"github.com/xerootg/llm-router/internal/config"
 	"github.com/xerootg/llm-router/internal/estimate"
+	"github.com/xerootg/llm-router/internal/fwesignals"
 	"github.com/xerootg/llm-router/internal/metrics"
 )
 
@@ -34,12 +35,20 @@ type Proxy struct {
 	transport http.RoundTripper
 	clients   map[string]config.Client
 	params    estimate.Params
+	// chain marks that an fwe signal source is in the fleet: slot requests
+	// get their prefix chain computed from the raw body once, here, and the
+	// chain rides on the ask. chainSalt is the fleet salt ("" for an unsalted
+	// fleet).
+	chain     bool
+	chainSalt string
 
-	mResponses *metrics.Vec
-	mUpstream  *metrics.Vec
-	mRetries   *metrics.Vec
-	mTtft      *metrics.Histogram
-	mDecode    *metrics.Histogram
+	mResponses     *metrics.Vec
+	mUpstream      *metrics.Vec
+	mRetries       *metrics.Vec
+	mSlotConflicts *metrics.Vec
+	mOvercount     *metrics.Vec
+	mTtft          *metrics.Histogram
+	mDecode        *metrics.Histogram
 }
 
 // ttftBuckets cover the range from a warm cache hit to a deep-context prefill
@@ -76,10 +85,19 @@ func decodeSpeed(events int, first, last time.Time) (tokPerSec float64, ok bool)
 // New builds the proxy. clients maps hex SHA-256 of API keys to clients.
 func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.Client, log *slog.Logger, reg *metrics.Registry) *Proxy {
 	dialer := &net.Dialer{Timeout: cfg.Timeouts.Connect.D(), KeepAlive: 30 * time.Second}
+	chain := false
+	for i := range cfg.Backends {
+		if cfg.Backends[i].Signals == "fwe" {
+			chain = len(cfg.Placement.Scorers) > 0
+			break
+		}
+	}
 	return &Proxy{
-		cfg: cfg,
-		bal: bal,
-		log: log,
+		cfg:       cfg,
+		bal:       bal,
+		log:       log,
+		chain:     chain,
+		chainSalt: cfg.Placement.SignalsSalt,
 		transport: &http.Transport{
 			Proxy:               nil,
 			DialContext:         dialer.DialContext,
@@ -96,9 +114,11 @@ func New(cfg *config.Config, bal *balancer.Balancer, clients map[string]config.C
 			AffinityMessages:    cfg.Affinity.Messages,
 			AffinityPromptBytes: cfg.Affinity.PromptBytes,
 		},
-		mResponses: reg.Counter("llm_router_responses_total", "Responses by backend and status code.", "backend", "code"),
-		mUpstream:  reg.Counter("llm_router_upstream_errors_total", "Upstream failures by kind (connect, request, stream, idle_timeout).", "backend", "kind"),
-		mRetries:   reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
+		mResponses:     reg.Counter("llm_router_responses_total", "Responses by backend and status code.", "backend", "code"),
+		mUpstream:      reg.Counter("llm_router_upstream_errors_total", "Upstream failures by kind (connect, request, stream, idle_timeout).", "backend", "kind"),
+		mRetries:       reg.Counter("llm_router_connect_retries_total", "Requests moved to another backend after a refused connection.", "backend"),
+		mSlotConflicts: reg.Counter("llm_router_fwe_slot_conflicts_total", "Slot conflicts: 409 answers that name a slot the pin wanted, by backend and the engine's error code.", "backend", "code"),
+		mOvercount:     reg.Counter("llm_router_fwe_credit_overcount_total", "Finished streamed pinned requests whose chunks report timings.cache_n below the prompt tokens the router credited (non-streamed answers are not parsed). Any positive count means the router counted on a slot that did not pay out.", "backend"),
 		mTtft: reg.Histogram("llm_router_ttft_seconds",
 			"Time from request arrival to the first response body byte, for responses that began with a successful status, by backend. llama-server sends no body before the first token (streams) or the whole answer (non-streaming), so this is the time to first token, queue wait included.", ttftBuckets, "backend"),
 		mDecode: reg.Histogram("llm_router_decode_tokens_per_second",
@@ -202,13 +222,30 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ask := balancer.Ask{Priority: client.Priority, Exclude: map[string]bool{}}
+	ask := balancer.Ask{Priority: client.Priority, Exclude: map[string]bool{}, Unpinned: map[string]bool{}}
+	conflicts := map[string]int{}
 	if r.Method == http.MethodPost && p.cfg.IsSlotPath(r.URL.Path) {
+		// fwe_slot is the router's member: a client sending one is either
+		// guessing at the contract or trying to pin another client's slot,
+		// and the router refuses it before anything reaches a backend.
+		if has, err := hasTopLevelKey(body, "fwe_slot"); err == nil && has {
+			rl.status = http.StatusBadRequest
+			writeError(w, rl.status, "invalid_request_error", "fwe_slot_reserved", "fwe_slot is set by the router; remove it from the request")
+			return
+		}
 		noOutput := strings.Contains(r.URL.Path, "embedding") || strings.Contains(r.URL.Path, "rerank")
 		info := estimate.Analyze(body, noOutput, keyHash, p.params)
 		ask.PromptTokens = info.PromptTokens
 		ask.NeedTokens = info.PromptTokens + info.OutputTokens
 		ask.ConversationKey = info.ConversationKey
+		ask.Pinnable = isPinnablePath(r.URL.Path)
+		if p.chain {
+			// The chain hashes the body exactly as the client sent it, once
+			// per request; a queued request keeps the chain of the body it
+			// arrived with. A body without a chain yields nil and earns no
+			// fwe cache credit.
+			ask.Chain = fwesignals.Chain(body, p.chainSalt)
+		}
 		rl.add("prompt_tokens_est", info.PromptTokens, "output_tokens", info.OutputTokens, "stream", info.Stream)
 		if info.Images > 0 {
 			rl.add("images", info.Images)
@@ -227,13 +264,26 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if lease.Queued > 0 {
 			rl.add("queued_ms", lease.Queued.Milliseconds())
 		}
-		var retry bool
+		var retry retryKind
 		rl.status, retry = p.forward(w, r, body, id, lease, rl, start)
-		if !retry {
+		switch retry {
+		case retryNone:
 			return
+		case retryConnect:
+			p.mRetries.Inc(lease.Backend)
+			ask.Exclude[lease.Backend] = true
+		case retrySlotConflict:
+			// The engine refused the pin: the request goes back to the same
+			// backend, pinned to another slot if an idle one is still
+			// unspent. Once the conflicts say the poll's picture is stale,
+			// the request is sent there unpinned and uncredited — it still
+			// takes a slot at the engine's own choice, and the conversation
+			// stays on the backend it was headed for.
+			conflicts[lease.Backend]++
+			if conflicts[lease.Backend] >= maxSlotConflicts {
+				ask.Unpinned[lease.Backend] = true
+			}
 		}
-		p.mRetries.Inc(lease.Backend)
-		ask.Exclude[lease.Backend] = true
 	}
 }
 
@@ -318,12 +368,47 @@ func isDialError(err error) bool {
 	return errors.As(err, &op) && op.Op == "dial"
 }
 
+// retryKind says what the caller should do after forward.
+type retryKind int
+
+// Retry kinds.
+const (
+	// retryNone: the response was relayed, whatever its status.
+	retryNone retryKind = iota
+	// retryConnect: the connection was refused before any response; the
+	// caller excludes the backend and tries elsewhere.
+	retryConnect
+	// retrySlotConflict: the engine refused the request's pin with a 409
+	// that names a slot conflict; the caller retries the same backend.
+	retrySlotConflict
+)
+
+// maxConflictBody bounds the 409 body the proxy reads to tell a slot
+// conflict from an ordinary one: an error body is small.
+const maxConflictBody = 64 << 10
+
+// setRelayHeaders copies the engine's headers onto the client response,
+// minus hop-by-hop fields, and adds the router's own.
+func (p *Proxy) setRelayHeaders(h http.Header, resp *http.Response, lease *balancer.Lease, id string) {
+	for k, vs := range resp.Header {
+		h[k] = append([]string(nil), vs...)
+	}
+	removeHop(h)
+	if *p.cfg.ResponseHeaders {
+		h.Set("X-LLM-Router-Backend", lease.Backend)
+		h.Set("X-LLM-Router-Reason", lease.Reason)
+	}
+	h.Set("X-Request-Id", id)
+}
+
 // forward sends the request to the leased backend and streams the answer. It
-// returns the status written and whether the caller should retry on another
-// backend (only when the connection was refused, before anything was sent to
-// the client). start is when the client's request arrived: the first byte of
-// the answer measures queue wait, tokenization and prefill together.
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, rl *requestLog, start time.Time) (int, bool) {
+// returns the status written and what the caller should do next: nothing
+// (the response was relayed), retry elsewhere after a refused connection, or
+// retry this backend after the engine refused the pin. A retry happens only
+// before anything was sent to the client. start is when the client's request
+// arrived: the first byte of the answer measures queue wait, tokenization
+// and prefill together.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, rl *requestLog, start time.Time) (int, retryKind) {
 	served := false
 	defer func() { lease.Release(served) }()
 
@@ -333,14 +418,30 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	timer := time.AfterFunc(idle, func() { cancel(errIdle) })
 	defer timer.Stop()
 
+	send := body
+	if lease.Pinned {
+		pinned, err := withSlotPin(body, lease.Pin)
+		if err != nil {
+			// The request dies here, before the engine could admit it: the
+			// pin is given back, or the slot would sit spent for nothing.
+			lease.NotAdmitted()
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_request", err.Error())
+			return http.StatusBadRequest, retryNone
+		}
+		send = pinned
+	}
+
 	target := *lease.URL
 	target.Path = lease.URL.Path + r.URL.Path
 	target.RawPath = ""
 	target.RawQuery = r.URL.RawQuery
-	out, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(ctx, r.Method, target.String(), bytes.NewReader(send))
 	if err != nil {
+		if lease.Pinned {
+			lease.NotAdmitted()
+		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_request", err.Error())
-		return http.StatusBadRequest, false
+		return http.StatusBadRequest, retryNone
 	}
 	out.Header = r.Header.Clone()
 	removeHop(out.Header)
@@ -367,36 +468,60 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		switch {
 		case r.Context().Err() != nil:
 			rl.add("error", "client disconnected before the response")
-			return 499, false
+			return 499, retryNone
 		case context.Cause(ctx) == errIdle:
 			p.mUpstream.Inc(lease.Backend, "idle_timeout")
 			rl.add("error", "upstream idle timeout before response headers")
 			writeError(w, http.StatusGatewayTimeout, "server_error", "upstream_timeout", "the backend did not answer in time")
-			return http.StatusGatewayTimeout, false
+			return http.StatusGatewayTimeout, retryNone
 		case isDialError(err):
+			// The request never reached the engine, so the pin it was
+			// granted cannot take effect.
+			lease.NotAdmitted()
 			p.mUpstream.Inc(lease.Backend, "connect")
 			p.bal.ConnectFailed(lease.Backend)
 			p.log.Warn("connect failed, trying the next backend", "id", id, "backend", lease.Backend, "error", err)
-			return 0, true
+			return 0, retryConnect
 		default:
 			p.mUpstream.Inc(lease.Backend, "request")
 			rl.add("error", err.Error())
 			writeError(w, http.StatusBadGateway, "server_error", "upstream_error", "the backend failed: "+err.Error())
-			return http.StatusBadGateway, false
+			return http.StatusBadGateway, retryNone
 		}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	h := w.Header()
-	for k, vs := range resp.Header {
-		h[k] = append([]string(nil), vs...)
+	// A 409 for a pinned request is read before any header is written. A
+	// slot conflict means the pin was refused: the pair stays spent, so the
+	// caller's re-decide picks a different slot instead of sending the same
+	// dead pin twice. Any other 409 is relayed as the engine answered it,
+	// and proves the request was never admitted.
+	if lease.Pinned && resp.StatusCode == http.StatusConflict {
+		// A read error before a complete conflict object arrives makes
+		// readSlotConflict return false so the body falls to the relay loop
+		// below; if a complete conflict object was already read, retrying is
+		// still right.
+		conflict, _ := io.ReadAll(io.LimitReader(resp.Body, maxConflictBody))
+		if code, ok := readSlotConflict(conflict); ok {
+			p.mSlotConflicts.Inc(lease.Backend, conflictCode(code))
+			rl.add("slot_conflict", code)
+			return 0, retrySlotConflict
+		}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(conflict), resp.Body), resp.Body}
 	}
-	removeHop(h)
-	if *p.cfg.ResponseHeaders {
-		h.Set("X-LLM-Router-Backend", lease.Backend)
-		h.Set("X-LLM-Router-Reason", lease.Reason)
+
+	// Every 4xx (an ordinary 409 included) and every 503 the engine sends,
+	// it sends before it would run the request, so the request was never
+	// admitted and the pin is given back. After admission the engine fails
+	// only with a 500.
+	if lease.Pinned && ((resp.StatusCode >= 400 && resp.StatusCode < 500) || resp.StatusCode == http.StatusServiceUnavailable) {
+		lease.NotAdmitted()
 	}
-	h.Set("X-Request-Id", id)
+
+	p.setRelayHeaders(w.Header(), resp, lease, id)
 	w.WriteHeader(resp.StatusCode)
 	rl.status = resp.StatusCode
 	p.mResponses.Inc(lease.Backend, strconv.Itoa(resp.StatusCode))
@@ -409,6 +534,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	// A successful event stream is measured for its decode speed: the time
 	// from its first data event to its last, and the events in between.
 	var events sseEvents
+	var answer answerTokens
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
 	for {
@@ -418,7 +544,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 				ttftDone = true
 				ttft := time.Since(start)
 				p.mTtft.Observe(ttft.Seconds(), lease.Backend)
+				lease.RecordTiming(ttft, 0)
 				rl.add("ttft_ms", ttft.Milliseconds())
+			}
+			if streamed {
+				answer.feed(buf[:k])
 			}
 			if streamed && events.feed(buf[:k]) > 0 {
 				now := time.Now()
@@ -430,18 +560,35 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
 				rl.add("bytes", n, "error", "client disconnected during the response")
-				return 499, false
+				return 499, retryNone
 			}
 			n += int64(k)
 			if ferr := rc.Flush(); ferr != nil {
 				rl.add("bytes", n, "error", "client disconnected during the response")
-				return 499, false
+				return 499, retryNone
 			}
 		}
 		if rerr == io.EOF {
 			if streamed {
+				// The whole answer arrived: its length in tokens, when the
+				// backend reported one, feeds the answer length the latency
+				// scorer expects. Events are no stand-in: an engine that
+				// holds a tool call back sends it as one event.
+				if tokens, ok := answer.count(); ok {
+					lease.RecordAnswer(tokens)
+				}
+				// A pinned request that reused fewer prompt tokens than the
+				// router credited means the slot it counted on did not pay
+				// out; the metric is the alarm, the log the evidence.
+				if lease.Pinned {
+					if reused, ok := answer.cache(); ok && lease.Credit > reused {
+						p.mOvercount.Inc(lease.Backend)
+						p.log.Warn("credited cache reuse did not pay out", "id", id, "backend", lease.Backend, "slot", lease.Pin.ID, "credit", lease.Credit, "cache_n", reused)
+					}
+				}
 				if tokPerSec, ok := decodeSpeed(events.n, firstEvent, lastEvent); ok {
 					p.mDecode.Observe(tokPerSec, lease.Backend)
+					lease.RecordTiming(0, tokPerSec)
 					rl.add("decode_events", events.n, "decode_tok_s", int64(tokPerSec+0.5))
 				}
 			}
@@ -451,7 +598,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			rl.add("bytes", n)
 			if r.Context().Err() != nil {
 				rl.add("error", "client disconnected during the response")
-				return 499, false
+				return 499, retryNone
 			}
 			kind := "stream"
 			if context.Cause(ctx) == errIdle {
@@ -466,5 +613,5 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	}
 	rl.add("bytes", n)
 	served = resp.StatusCode < 400
-	return resp.StatusCode, false
+	return resp.StatusCode, retryNone
 }

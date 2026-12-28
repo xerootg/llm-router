@@ -302,7 +302,7 @@ backends:
 	if len(v.Free) != 4 || v.Free[3] != 200_000 {
 		t.Fatalf("free after unseen lease: %v", v.Free)
 	}
-	if d := Decide([]View{v}, Request{PromptTokens: 300_000, NeedTokens: 300_000}, b.policy); d.Action != Queue {
+	if d := Decide([]View{v}, Request{PromptTokens: 300_000, NeedTokens: 300_000}, b.policy, nil); d.Action != Queue {
 		t.Fatalf("second large request: %v, want queue", d.Action)
 	}
 	// A later poll shows the slot busy; the lease is no longer double counted.
@@ -497,7 +497,7 @@ func TestContextGauges(t *testing.T) {
 				backend = strings.Trim(backend, `"`)
 			}
 			var v float64
-			fmt.Sscanf(rest, "%g", &v)
+			_, _ = fmt.Sscanf(rest, "%g", &v)
 			if out[fam] == nil {
 				out[fam] = map[string]float64{}
 			}
@@ -718,5 +718,153 @@ backends:
 	fourth := acquire(t, b, ask)
 	if fourth.Backend != "b" || fourth.Reason != ReasonSpill {
 		t.Fatalf("fourth: %s/%s, want b/spill with three busy", fourth.Backend, fourth.Reason)
+	}
+}
+
+// scoredBackends: two equal backends, so the queue scorer's tie-break is the
+// preference order and a single busy slot flips the score.
+const scoredBackends = `
+queue: {max_size: 3, timeout: 200ms}
+placement: {scorers: {queue: 1}}
+backends:
+  - name: big
+    url: http://backend-a.example:8080
+    reserve_slots: 1
+    capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
+  - name: small
+    url: http://backend-b.example:8080
+    reserve_slots: 1
+    capacity: {fallback_slots: 3, fallback_slot_ctx: 1000000}
+`
+
+func TestPlacementDefaultsToFirstFit(t *testing.T) {
+	// Without a placement section the router keeps its exact
+	// preference-order behaviour: no scorers, no signal source.
+	b, _ := newTestBalancer(t, twoBackends)
+	if b.policy.Scorers != nil || b.signals != nil {
+		t.Fatalf("no placement section: scorers=%v signals=%v, want both nil", b.policy.Scorers, b.signals)
+	}
+	ask := Ask{PromptTokens: 100, NeedTokens: 200}
+	first := acquire(t, b, ask)
+	second := acquire(t, b, ask)
+	third := acquire(t, b, ask)
+	if got := first.Backend + "/" + first.Reason; got != "big/preferred" {
+		t.Fatalf("first: %s, want big/preferred", got)
+	}
+	if got := second.Backend + "/" + second.Reason; got != "big/preferred" {
+		t.Fatalf("second: %s, want big/preferred", got)
+	}
+	if got := third.Backend + "/" + third.Reason; got != "small/spill" {
+		t.Fatalf("third: %s, want small/spill", got)
+	}
+}
+
+func TestPlacementScoredRouting(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	ask := Ask{PromptTokens: 100, NeedTokens: 200}
+
+	// Both idle: the tie keeps the preference order, reported as scored.
+	first := acquire(t, b, ask)
+	if got := first.Backend + "/" + first.Reason; got != "big/scored" {
+		t.Fatalf("first: %s, want big/scored", got)
+	}
+	// One busy slot at big: the idle backend scores better.
+	second := acquire(t, b, ask)
+	if got := second.Backend + "/" + second.Reason; got != "small/scored" {
+		t.Fatalf("second: %s, want small/scored", got)
+	}
+	// One busy each: the tie keeps the preference order again.
+	third := acquire(t, b, ask)
+	if got := third.Backend + "/" + third.Reason; got != "big/scored" {
+		t.Fatalf("third: %s, want big/scored", got)
+	}
+	// Two busy at big, one at small: small still scores better (0.5 vs 0.25)
+	// and takes the request.
+	fourth := acquire(t, b, ask)
+	if got := fourth.Backend + "/" + fourth.Reason; got != "small/scored" {
+		t.Fatalf("fourth: %s, want small/scored", got)
+	}
+	// Nothing fits a new conversation any more: the queue, as without scorers.
+	done := make(chan *Lease)
+	go func() { done <- acquire(t, b, ask) }()
+	waitQueue(t, b, 1)
+	first.Release(true)
+	l := <-done
+	if l.Backend != "big" {
+		t.Fatalf("queued request went to %s, want big", l.Backend)
+	}
+}
+
+func TestPlacementAffinityMargin(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	ask := Ask{PromptTokens: 100, NeedTokens: 200, ConversationKey: "conv"}
+
+	// The first request settles the conversation on big.
+	l := acquire(t, b, ask)
+	l.Release(true)
+	again := acquire(t, b, ask)
+	if got := again.Backend + "/" + again.Reason; got != "big/affinity" {
+		t.Fatalf("continuation: %s, want big/affinity", got)
+	}
+	again.Release(true)
+
+	// Load big past the margin: two busy slots score 0.25 against an idle
+	// small at 0.75, far beyond the default margin, so the request leaves
+	// the cache behind and the decision is a scored one.
+	hold := acquire(t, b, ask)
+	moved := acquire(t, b, ask)
+	if got := moved.Backend + "/" + moved.Reason; got != "small/scored" {
+		t.Fatalf("loaded: %s, want small/scored", got)
+	}
+	hold.Release(false)
+}
+
+func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	l := acquire(t, b, Ask{PromptTokens: 1000, NeedTokens: 2000})
+	l.Queued = 2 * time.Second
+	l.RecordTiming(12*time.Second, 25)
+	l.Release(true)
+
+	views := b.views(b.now())
+	sig := b.signals.Signals(views, Request{})
+	want := 1000.0 / 10.0
+	if math.Abs(sig["big"].PrefillTokS-want) > 1e-9 {
+		t.Fatalf("prefill rate %v, want %v", sig["big"].PrefillTokS, want)
+	}
+	if sig["big"].DecodeTokS != 25 {
+		t.Fatalf("decode rate %v, want 25", sig["big"].DecodeTokS)
+	}
+
+	// A passthrough lease takes no slot and teaches nothing.
+	p := acquire(t, b, Ask{PromptTokens: 1000, NeedTokens: 2000, Passthrough: true})
+	p.RecordTiming(5*time.Second, 5)
+	p.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-want) > 1e-9 || sig["big"].DecodeTokS != 25 {
+		t.Fatalf("passthrough taught: %+v", sig["big"])
+	}
+}
+
+// The expected answer length starts at placement.expected_output_tokens and
+// follows the answers leases report; a passthrough lease teaches nothing.
+// Requests carry the current figure for the latency scorer to cap.
+func TestAnswerLengthAverage(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	if got := b.request(Ask{PromptTokens: 100, NeedTokens: 200}, b.now()).ExpectedOutputTokens; got != 512 {
+		t.Fatalf("seeded expected length %d, want 512", got)
+	}
+	l := acquire(t, b, Ask{PromptTokens: 100, NeedTokens: 200})
+	l.RecordAnswer(1512)
+	l.Release(true)
+	// One answer moves the average a tenth of the way: 512 + (1512-512)/10.
+	if got := b.request(Ask{PromptTokens: 100, NeedTokens: 200}, b.now()).ExpectedOutputTokens; got != 612 {
+		t.Fatalf("expected length after one answer %d, want 612", got)
+	}
+	p := acquire(t, b, Ask{Passthrough: true})
+	p.RecordAnswer(100_000)
+	p.Release(true)
+	if got := b.Status().ExpectedOutputTokens; got != 612 {
+		t.Fatalf("expected length after a passthrough answer %d, want 612 (unchanged)", got)
 	}
 }

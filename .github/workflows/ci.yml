@@ -26,10 +26,16 @@ jobs:
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - name: go vet
         run: go vet ./...
-      - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
       - name: test (race)
         run: go test -race -count=1 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: go mod tidy
+        run: go mod tidy && git diff --exit-code go.mod go.sum
       - name: build
         run: CGO_ENABLED=0 go build -trimpath -o llm-router ./cmd/llm-router && ./llm-router -version
 

@@ -117,12 +117,17 @@ func leaseRig(t *testing.T, yaml string) (proxyURL, adminURL string) {
 	pl, _ := net.Listen("tcp", "127.0.0.1:0")
 	al, _ := net.Listen("tcp", "127.0.0.1:0")
 	stopCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
+	// done only signals that run has stopped; its error is uninteresting
+	// here (the stop is the assertion), so the goroutine drops it.
+	done := make(chan struct{}, 1)
 	logw := io.Discard
 	if testing.Verbose() {
 		logw = os.Stderr
 	}
-	go func() { done <- run(stopCtx, pl, al, cfg, clients, slog.New(slog.NewTextHandler(logw, nil))) }()
+	go func() {
+		_ = run(stopCtx, pl, al, cfg, clients, slog.New(slog.NewTextHandler(logw, nil)))
+		close(done)
+	}()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -142,7 +147,7 @@ func streamChat(t *testing.T, proxyURL, content string) (*http.Response, *bufio.
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { resp.Body.Close() })
+	t.Cleanup(func() { _ = resp.Body.Close() })
 	br := bufio.NewReader(resp.Body)
 	if line, _ := br.ReadString('\n'); line != "data: 1\n" {
 		t.Fatalf("first line %q", line)
@@ -157,8 +162,8 @@ func chat(t *testing.T, proxyURL, content string) *http.Response {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	return resp
 }
 
@@ -172,7 +177,7 @@ func leasePost(t *testing.T, adminURL, path, body, key string) (int, map[string]
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var out map[string]any
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = json.Unmarshal(raw, &out)
@@ -187,7 +192,7 @@ func leaseStatus(t *testing.T, adminURL, key string) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
@@ -404,8 +409,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("no key: status %d, want 200", resp.StatusCode)
 	}
@@ -416,8 +421,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("probe blocked: %d", resp.StatusCode)
 	}
@@ -426,8 +431,8 @@ func TestLeaseAuth(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("%s without key: %d, want 401", path, resp.StatusCode)
 		}
@@ -438,8 +443,8 @@ func TestLeaseAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list with key: %d", resp.StatusCode)
 	}
@@ -473,6 +478,10 @@ func TestLeaseCLI(t *testing.T) {
 	if code := runLease(append([]string{"wait", "-backend", "b0", "-timeout", "2s"}, addr...), getenv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "drained") {
 		t.Fatalf("wait: code %d out %q err %q", code, out.String(), errBuf.String())
 	}
+	// The box is down for its maintenance, so after the release b0 stays
+	// returning (its health checks fail) for as long as the checks below
+	// need: a healthy box returns after Rise checks, within milliseconds here.
+	a.healthy.Store(false)
 	out.Reset()
 	if code := runLease(append([]string{"release", "-backend", "b0", "-holder", "agent"}, addr...), getenv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "returning") {
 		t.Fatalf("release: code %d out %q err %q", code, out.String(), errBuf.String())
