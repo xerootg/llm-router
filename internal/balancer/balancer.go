@@ -98,24 +98,28 @@ func (l *Lease) Release(served bool) {
 	l.once.Do(func() { l.b.release(l, served) })
 }
 
-// RecordTiming reports what a streamed response's wall clock showed, so the
-// placement signal source's history tracks the backend when the stream carried
-// no engine timings of its own: ttft is the time to the first response byte
-// (queue wait included) and decodePerStream the streamed decode rate in tokens
-// per second (0 when it was not measured). The prefill rate is estimated from
-// the uncached prompt only (l.prompt minus the cached prefix l.Credit the
-// decision counted on the backend) over the part of the ttft after the queue
-// wait; a request whose prompt was fully covered by the credited cache teaches
-// no prefill rate rather than counting cached tokens as raw prefill speed.
+// MinPrefillTokens is the smallest uncached prompt (in tokens) from which the
+// router learns a prefill throughput sample. Smaller prompts (including
+// llama-server's prompt_n = 1 re-evaluation on a full KV cache hit, and short
+// chat continuations) run at single-token speed or are dominated by fixed
+// tokenization and round-trip overhead rather than batched prefill throughput.
+const MinPrefillTokens = 1024
+
+// RecordTiming reports what a streamed response's wall clock showed when the
+// stream carried no engine timings of its own: ttft is the time to the first
+// response byte (queue wait included) and decodePerStream the streamed decode
+// rate in tokens per second (0 when it was not measured). A prefill rate is
+// learned only when the decision counted no cached prefix on the backend
+// (l.Credit == 0, because router-side affinity cannot distinguish a warm cache
+// hit from an evicted slot) and l.prompt is at least MinPrefillTokens.
 // Passthrough requests take no slot and teach nothing; they are ignored.
 func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
 	if !l.tracked {
 		return
 	}
 	var s Sample
-	uncached := max(l.prompt-l.Credit, 0)
-	if uncached > 0 && ttft > l.Queued {
-		s.PrefillTokS = float64(uncached) / (ttft - l.Queued).Seconds()
+	if l.Credit == 0 && l.prompt >= MinPrefillTokens && ttft > l.Queued {
+		s.PrefillTokS = float64(l.prompt) / (ttft - l.Queued).Seconds()
 	}
 	s.DecodeTokS = decodePerStream
 	l.b.RecordSample(l.Backend, s)

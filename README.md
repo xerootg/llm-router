@@ -155,11 +155,19 @@ about. Known scorers:
 - `queue` — the live capacity picture: free slots against busy ones.
 - `latency` — the predicted seconds to a finished answer of the expected length, from the prefill
   and decode rates the router has observed at that backend (an EWMA over streamed responses served
-  there, seeded optionally from per-backend `seed_prefill_tok_per_s` and `seed_decode_tok_per_s`:
-  prefill from `timings.prompt_per_second` when `timings.prompt_n > 0`, else the uncached prompt
-  estimate over post-queue time to the first streamed byte; decode from
-  `timings.predicted_per_second` when `timings.predicted_n >= 2`, else the span of the streamed
-  events; non-streamed responses arrive whole and do not feed either rate); a backend with
+  there, recorded when each stream ends or aborts after its first byte, and seeded optionally when
+  `placement.scorers` is set from per-backend `seed_prefill_tok_per_s` and `seed_decode_tok_per_s`
+  — each seed counts as the initial EWMA sample, clamped to `0.1..100000` and blended with later
+  samples at `alpha = 0.25`, and setting only one seed still leaves the backend unmeasured until
+  the other rate is observed: prefill from `timings.prompt_per_second` when
+  `timings.prompt_n >= 1024`, else — for streams without `timings` when the decision counted no
+  cached prefix (`credit == 0`) and the prompt estimate is at least `1024` tokens — the prompt
+  estimate over post-queue time to the first streamed byte; smaller prompts, including
+  llama-server's `prompt_n = 1` re-evaluation on a full cache hit, and credited streams without
+  `timings` where affinity cannot tell a cache hit from an evicted slot, leave the prefill
+  estimate unchanged; decode from `timings.predicted_per_second` when `timings.predicted_n >= 2`,
+  else the span of at least 32 streamed token events; non-streamed responses arrive whole and do
+  not feed either rate); a backend with
   `signals: fwe` reports engine-measured rates instead while its
   signals body is usable, and the router does not mix in its own samples there. Each backend is
   predicted to prefill only the

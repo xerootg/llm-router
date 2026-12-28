@@ -821,14 +821,14 @@ func TestPlacementAffinityMargin(t *testing.T) {
 
 func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
 	b, _ := newTestBalancer(t, scoredBackends)
-	l := acquire(t, b, Ask{PromptTokens: 1000, NeedTokens: 2000})
+	l := acquire(t, b, Ask{PromptTokens: 2000, NeedTokens: 3000})
 	l.Queued = 2 * time.Second
 	l.RecordTiming(12*time.Second, 25)
 	l.Release(true)
 
 	views := b.views(b.now())
 	sig := b.signals.Signals(views, Request{})
-	want := 1000.0 / 10.0
+	want := 2000.0 / 10.0
 	if math.Abs(sig["big"].PrefillTokS-want) > 1e-9 {
 		t.Fatalf("prefill rate %v, want %v", sig["big"].PrefillTokS, want)
 	}
@@ -837,7 +837,7 @@ func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
 	}
 
 	// A passthrough lease takes no slot and teaches nothing.
-	p := acquire(t, b, Ask{PromptTokens: 1000, NeedTokens: 2000, Passthrough: true})
+	p := acquire(t, b, Ask{PromptTokens: 2000, NeedTokens: 3000, Passthrough: true})
 	p.RecordTiming(5*time.Second, 5)
 	p.Release(true)
 	sig = b.signals.Signals(b.views(b.now()), Request{})
@@ -846,37 +846,41 @@ func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
 	}
 }
 
-// RecordTiming divides only the uncached prompt (l.prompt - l.Credit) by
-// post-queue TTFT, so a cache hit on an affinity continuation cannot inflate
-// the backend's estimated prefill throughput; a prompt covered completely by
-// credit leaves the prefill estimate untouched.
-func TestLeaseRecordTimingSubtractsCreditedCache(t *testing.T) {
+// RecordTiming learns prefill throughput only on uncredited requests whose
+// prompt is at least MinPrefillTokens (1024): smaller prompts and credited
+// affinity continuations (where affinity cannot distinguish a warm hit from a
+// slot eviction) leave PrefillTokS untouched.
+func TestLeaseRecordTimingSkipsSmallAndCreditedPrompts(t *testing.T) {
 	b, _ := newTestBalancer(t, scoredBackends)
+	// Below MinPrefillTokens (1023): teaches decode only, prefill stays 0.
+	small := acquire(t, b, Ask{PromptTokens: MinPrefillTokens - 1, NeedTokens: 2000})
+	small.RecordTiming(time.Second, 20)
+	small.Release(true)
+	sig := b.signals.Signals(b.views(b.now()), Request{})
+	if sig["big"].PrefillTokS != 0 {
+		t.Fatalf("prompt below MinPrefillTokens taught prefill rate %v, want 0", sig["big"].PrefillTokS)
+	}
+
+	// Exact MinPrefillTokens (1024) uncredited: teaches 1024 / 10.24s = 100 tok/s.
 	first := acquire(t, b, Ask{PromptTokens: 20000, NeedTokens: 21000, ConversationKey: "conv-1"})
 	first.RecordTiming(200*time.Second, 20)
 	first.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-100) > 1e-9 {
+		t.Fatalf("prefill rate after 20k uncredited turn = %v, want 100", sig["big"].PrefillTokS)
+	}
 
-	// Continuation with 20k cached and 500 uncached tokens taking 5s -> 100 tok/s
-	// (EWMA: 100*0.75 + 100*0.25 = 100), not 20500/5s = 4100 tok/s.
-	cont := acquire(t, b, Ask{PromptTokens: 20500, NeedTokens: 21500, ConversationKey: "conv-1"})
+	// Credited affinity continuation (even with >1024 growth): Credit > 0 skips
+	// fallback prefill learning so neither a cache hit nor an evicted slot skews EWMA.
+	cont := acquire(t, b, Ask{PromptTokens: 25000, NeedTokens: 26000, ConversationKey: "conv-1"})
 	if cont.Credit != 20000 {
 		t.Fatalf("continuation credit = %d, want 20000", cont.Credit)
 	}
-	cont.RecordTiming(5*time.Second, 20)
+	cont.RecordTiming(50*time.Millisecond, 20)
 	cont.Release(true)
-
-	sig := b.signals.Signals(b.views(b.now()), Request{})
-	if math.Abs(sig["big"].PrefillTokS-100) > 1e-9 {
-		t.Fatalf("prefill rate after cached continuation = %v, want 100", sig["big"].PrefillTokS)
-	}
-
-	// Fully cached prompt (prompt <= credit): uncached == 0 teaches no prefill sample.
-	same := acquire(t, b, Ask{PromptTokens: 20000, NeedTokens: 21000, ConversationKey: "conv-1"})
-	same.RecordTiming(10*time.Millisecond, 30)
-	same.Release(true)
 	sig = b.signals.Signals(b.views(b.now()), Request{})
 	if math.Abs(sig["big"].PrefillTokS-100) > 1e-9 {
-		t.Fatalf("fully cached turn altered prefill rate to %v, want 100", sig["big"].PrefillTokS)
+		t.Fatalf("credited continuation altered prefill rate to %v, want 100", sig["big"].PrefillTokS)
 	}
 
 	// RecordRates folds direct engine timings and ignores zero components and passthrough.
@@ -886,6 +890,13 @@ func TestLeaseRecordTimingSubtractsCreditedCache(t *testing.T) {
 	sig = b.signals.Signals(b.views(b.now()), Request{})
 	if math.Abs(sig["big"].PrefillTokS-125) > 1e-9 {
 		t.Fatalf("prefill rate after RecordRates(200, 0) = %v, want 125", sig["big"].PrefillTokS)
+	}
+	pass := acquire(t, b, Ask{Passthrough: true})
+	pass.RecordRates(5000, 500)
+	pass.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-125) > 1e-9 {
+		t.Fatalf("passthrough RecordRates altered prefill rate to %v, want 125", sig["big"].PrefillTokS)
 	}
 }
 

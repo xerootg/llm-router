@@ -93,36 +93,51 @@ func TestAnswerTimingsRates(t *testing.T) {
 		stream      string
 		wantPrefill float64
 		hasPrefill  bool
-		zeroPrompt  bool
+		smallPrompt bool
 		wantDecode  float64
 		hasDecode   bool
 	}{
 		{
-			name:        "uncached prompt and multi-token decode",
-			stream:      "data: {\"choices\":[],\"timings\":{\"cache_n\":100,\"prompt_n\":500,\"prompt_per_second\":935.5,\"predicted_n\":12,\"predicted_per_second\":61.25}}\n\n",
+			name:        "uncached prompt at threshold and multi-token decode",
+			stream:      "data: {\"choices\":[],\"timings\":{\"cache_n\":100,\"prompt_n\":1024,\"prompt_per_second\":935.5,\"predicted_n\":12,\"predicted_per_second\":61.25}}\n\n",
 			wantPrefill: 935.5,
 			hasPrefill:  true,
 			wantDecode:  61.25,
 			hasDecode:   true,
 		},
 		{
-			name:       "full cache hit prompt_n zero",
-			stream:     "data: {\"choices\":[],\"timings\":{\"cache_n\":5000,\"prompt_n\":0,\"prompt_per_second\":99999,\"predicted_n\":4,\"predicted_per_second\":18}}\n\n",
-			hasPrefill: false,
-			zeroPrompt: true,
-			wantDecode: 18,
-			hasDecode:  true,
+			name:        "llama-server cache hit prompt_n 1 is smallUncachedPrompt",
+			stream:      "data: {\"choices\":[],\"timings\":{\"cache_n\":5000,\"prompt_n\":1,\"prompt_per_second\":58.2,\"predicted_n\":4,\"predicted_per_second\":18}}\n\n",
+			hasPrefill:  false,
+			smallPrompt: true,
+			wantDecode:  18,
+			hasDecode:   true,
+		},
+		{
+			name:        "below threshold 1023 is smallUncachedPrompt",
+			stream:      "data: {\"choices\":[],\"timings\":{\"prompt_n\":1023,\"prompt_per_second\":800,\"predicted_n\":2,\"predicted_per_second\":40}}\n\n",
+			hasPrefill:  false,
+			smallPrompt: true,
+			wantDecode:  40,
+			hasDecode:   true,
 		},
 		{
 			name:        "single predicted token does not report decode rate",
-			stream:      "data: {\"choices\":[],\"timings\":{\"prompt_n\":50,\"prompt_per_second\":400,\"predicted_n\":1,\"predicted_per_second\":10000}}\n\n",
+			stream:      "data: {\"choices\":[],\"timings\":{\"prompt_n\":2048,\"prompt_per_second\":400,\"predicted_n\":1,\"predicted_per_second\":10000}}\n\n",
 			wantPrefill: 400,
 			hasPrefill:  true,
 			hasDecode:   false,
 		},
 		{
+			name:        "later chunk below threshold resets earlier prefill and decode rates",
+			stream:      "data: {\"timings\":{\"prompt_n\":2048,\"prompt_per_second\":900,\"predicted_n\":10,\"predicted_per_second\":50}}\n\ndata: {\"timings\":{\"prompt_n\":1,\"prompt_per_second\":45,\"predicted_n\":1,\"predicted_per_second\":999}}\n\n",
+			hasPrefill:  false,
+			smallPrompt: true,
+			hasDecode:   false,
+		},
+		{
 			name:       "non-positive rates ignored",
-			stream:     "data: {\"choices\":[],\"timings\":{\"prompt_n\":50,\"prompt_per_second\":0,\"predicted_n\":10,\"predicted_per_second\":-5}}\n\n",
+			stream:     "data: {\"choices\":[],\"timings\":{\"prompt_n\":2048,\"prompt_per_second\":0,\"predicted_n\":10,\"predicted_per_second\":-5}}\n\n",
 			hasPrefill: false,
 			hasDecode:  false,
 		},
@@ -134,8 +149,8 @@ func TestAnswerTimingsRates(t *testing.T) {
 			if pok != tc.hasPrefill || (pok && p != tc.wantPrefill) {
 				t.Fatalf("prefillRate = (%v, %v), want (%v, %v)", p, pok, tc.wantPrefill, tc.hasPrefill)
 			}
-			if got := a.zeroUncachedPrompt(); got != tc.zeroPrompt {
-				t.Fatalf("zeroUncachedPrompt = %v, want %v", got, tc.zeroPrompt)
+			if got := a.smallUncachedPrompt(); got != tc.smallPrompt {
+				t.Fatalf("smallUncachedPrompt = %v, want %v", got, tc.smallPrompt)
 			}
 			d, dok := a.decodeRate()
 			if dok != tc.hasDecode || (dok && d != tc.wantDecode) {

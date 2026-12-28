@@ -319,8 +319,11 @@ backends:
 		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: -1}]",
 		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: -0.1}]",
 		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: .nan}]",
-		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: .inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: .inf}]",
 		"backends: [{name: a, url: 'http://x.example', seed_prefill_tok_per_s: -.inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: .nan}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: .inf}]",
+		"backends: [{name: a, url: 'http://x.example', seed_decode_tok_per_s: -.inf}]",
 	} {
 		if _, err := Parse([]byte(bad), env(nil), os.ReadFile); err == nil {
 			t.Errorf("%q parsed, want an error", bad)

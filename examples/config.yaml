@@ -76,11 +76,12 @@ long_prompt:
 #   latency     — predicted seconds to a finished answer of the expected
 #     length, from the prefill and decode rates the router has observed at
 #     that backend (engine-measured on a backend with signals: fwe, otherwise
-#     streamed timings / uncached post-queue TTFT, seeded optionally by each
-#     backend's seed_prefill_tok_per_s and seed_decode_tok_per_s). Each backend
-#     prefills only what its own cache does not hold, so latency already counts
-#     the cache: prefix_cache and latency cannot both be weighted (the router
-#     refuses to start).
+#     streamed timings with prompt_n >= 1024 / uncredited >= 1024-token
+#     post-queue TTFT recorded at stream end, seeded optionally when scorers
+#     are enabled by each backend's seed_prefill_tok_per_s and
+#     seed_decode_tok_per_s). Each backend prefills only what its own cache
+#     does not hold, so latency already counts the cache: prefix_cache and
+#     latency cannot both be weighted (the router refuses to start).
 #
 # When backends carry seed_prefill_tok_per_s / seed_decode_tok_per_s (or
 # signals: fwe) and differ strongly in speed, weight latency above queue (for
@@ -143,8 +144,8 @@ backends:
     # max_busy_slots: 2        # optional: no new conversation here once 2 slots are busy (a prompt being
                              # read or an answer being generated); the next backend with room gets it, else
                              # the request waits. A conversation already here continues here. Default 0: off.
-    # seed_prefill_tok_per_s: 900  # optional initial rates for the latency scorer before streamed
-    # seed_decode_tok_per_s: 60    # traffic is observed (0 = unknown until measured)
+    # seed_prefill_tok_per_s: 900  # optional initial EWMA sample (clamped to 0.1..100000) for the
+    # seed_decode_tok_per_s: 60    # latency scorer when placement.scorers is set (both needed to score)
     health:
       path: /health
       interval: 10s

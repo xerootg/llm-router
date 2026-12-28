@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+
+	"github.com/xerootg/llm-router/internal/balancer"
 )
 
 // maxCountLine bounds the data line answerTokens will parse. The chunks that
@@ -89,17 +91,19 @@ func (a *answerTokens) cache() (int, bool) {
 }
 
 // prefillRate is the engine-reported uncached prefill rate
-// (timings.prompt_per_second), ok true only when timings.prompt_n > 0 and the
-// rate is finite and positive.
+// (timings.prompt_per_second), ok true only when timings.prompt_n is at least
+// balancer.MinPrefillTokens and the rate is finite and positive.
 func (a *answerTokens) prefillRate() (float64, bool) {
 	return a.prefillTokS, a.prefillSet
 }
 
-// zeroUncachedPrompt reports that a chunk carried timings.prompt_n == 0: the
-// whole prompt was served from the engine's KV cache, so there was no uncached
-// prefill work to estimate from wall-clock TTFT.
-func (a *answerTokens) zeroUncachedPrompt() bool {
-	return a.promptNSet && a.promptN == 0
+// smallUncachedPrompt reports that a chunk carried a non-negative
+// timings.prompt_n below balancer.MinPrefillTokens (for example llama-server's
+// prompt_n = 1 on a full KV cache hit, or a short continuation): too few
+// tokens were prefilled to measure batched prefill speed, so the proxy must
+// not fall back to estimating prefill from wall-clock TTFT either.
+func (a *answerTokens) smallUncachedPrompt() bool {
+	return a.promptNSet && a.promptN < balancer.MinPrefillTokens
 }
 
 // decodeRate is the engine-reported decode rate
@@ -157,13 +161,17 @@ func (a *answerTokens) parse(line []byte) {
 	}
 	if c.Timings.PromptN != nil && *c.Timings.PromptN >= 0 {
 		a.promptN, a.promptNSet = *c.Timings.PromptN, true
-		if *c.Timings.PromptN > 0 && finitePositive(c.Timings.PromptPerSecond) {
+		if *c.Timings.PromptN >= balancer.MinPrefillTokens && finitePositive(c.Timings.PromptPerSecond) {
 			a.prefillTokS, a.prefillSet = *c.Timings.PromptPerSecond, true
 		} else {
 			a.prefillTokS, a.prefillSet = 0, false
 		}
 	}
-	if c.Timings.PredictedN != nil && *c.Timings.PredictedN >= minReportedDecodeTokens && finitePositive(c.Timings.PredictedPerSecond) {
-		a.decodeTokS, a.decodeSet = *c.Timings.PredictedPerSecond, true
+	if c.Timings.PredictedN != nil && *c.Timings.PredictedN >= 0 {
+		if *c.Timings.PredictedN >= minReportedDecodeTokens && finitePositive(c.Timings.PredictedPerSecond) {
+			a.decodeTokS, a.decodeSet = *c.Timings.PredictedPerSecond, true
+		} else {
+			a.decodeTokS, a.decodeSet = 0, false
+		}
 	}
 }

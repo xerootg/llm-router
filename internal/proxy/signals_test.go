@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xerootg/llm-router/internal/balancer"
 	"github.com/xerootg/llm-router/internal/config"
@@ -143,9 +144,12 @@ func TestFweSignalsEndToEnd(t *testing.T) {
 }
 
 // Non-streamed answers arrive whole and must not teach prefill rates; streamed
-// answers feed engine-reported timings (and skip prefill rate updates on 100%
-// cache hits where timings.prompt_n == 0).
-func TestStreamedTimingsAndNonStreamedSkipEndToEnd(t *testing.T) {
+// answers feed engine-reported timings (skipping prefill rate updates when
+// timings.prompt_n < 1024, such as llama-server's prompt_n = 1 on a full cache
+// hit) and fall back to wall-clock TTFT + SSE event span when a stream carries
+// no timings (such as /v1/messages), including partial streams cancelled after
+// the first byte.
+func TestStreamedTimingsFallbackAndDisconnectEndToEnd(t *testing.T) {
 	makeBackend := func(handler http.HandlerFunc) *httptest.Server {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -161,7 +165,10 @@ func TestStreamedTimingsAndNonStreamedSkipEndToEnd(t *testing.T) {
 		return s
 	}
 
-	var b0EmitRealTimings atomic.Bool
+	// b0 starts completely unseeded (neither prefill nor decode rate known).
+	var b0Mode atomic.Int32
+	b0FirstChunk := make(chan struct{}, 4)
+	b0HoldDisconnect := make(chan struct{})
 	b0Srv := makeBackend(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Stream bool `json:"stream"`
@@ -173,26 +180,70 @@ func TestStreamedTimingsAndNonStreamedSkipEndToEnd(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		if b0EmitRealTimings.Load() {
+		flusher, _ := w.(http.Flusher)
+		switch b0Mode.Load() {
+		case 0:
+			// llama-server full cache hit (prompt_n == 1 < 1024) with predicted_n >= 2:
+			// teaches decode rate (100 tok/s) ONLY via answer.decodeRate() (only 3 SSE events,
+			// below decodeSpeed's 34-event minimum!), and MUST NOT teach prefill rate!
 			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
-				"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":200,\"prompt_per_second\":2000,\"predicted_n\":10,\"predicted_per_second\":100}}\n\n" +
+				"data: {\"choices\":[],\"timings\":{\"cache_n\":4000,\"prompt_n\":1,\"prompt_per_second\":55,\"predicted_n\":10,\"predicted_per_second\":100}}\n\n" +
 				"data: [DONE]\n\n"))
-			return
+		case 1:
+			// Partial stream with small prompt_n (< 1024) already reported before client disconnect:
+			// recordStreamPrefill's smallUncachedPrompt guard must block wall-clock fallback!
+			_, _ = w.Write([]byte("data: {\"choices\":[],\"timings\":{\"prompt_n\":1,\"prompt_per_second\":55}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			b0FirstChunk <- struct{}{}
+			<-r.Context().Done()
+		case 2:
+			// Partial stream without timings (like /v1/messages) cancelled after first byte:
+			// recordStreamPrefill must fall back to RecordTiming on the >= 1024-token prompt!
+			time.Sleep(5 * time.Millisecond)
+			_, _ = w.Write([]byte("data: {\"type\":\"content_block_delta\"}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			b0FirstChunk <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-b0HoldDisconnect:
+			}
+		case 3:
+			// Complete stream without timings (like /v1/messages) and >= 34 events spaced > 1 ms:
+			// exercises EOF wall-clock RecordTiming + decodeSpeed fallback!
+			time.Sleep(5 * time.Millisecond)
+			_, _ = w.Write([]byte("data: {\"delta\":0}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(5 * time.Millisecond)
+			var sb strings.Builder
+			for i := 1; i < 36; i++ {
+				fmt.Fprintf(&sb, "data: {\"delta\":%d}\n\n", i)
+			}
+			_, _ = w.Write([]byte(sb.String()))
+		case 4:
+			// Complete stream carrying engine timings with prompt_n >= 1024 and only 3 events:
+			// teaches BOTH prefill (2000) and decode (100) strictly through answer.prefillRate/decodeRate!
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":2048,\"prompt_per_second\":2000,\"predicted_n\":10,\"predicted_per_second\":100}}\n\n" +
+				"data: [DONE]\n\n"))
 		}
-		// 100% cache hit (prompt_n == 0): must NOT record prompt_per_second into b0's prefill rate.
-		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
-			"data: {\"choices\":[],\"timings\":{\"cache_n\":4000,\"prompt_n\":0,\"prompt_per_second\":99999,\"predicted_n\":10,\"predicted_per_second\":50}}\n\n" +
-			"data: [DONE]\n\n"))
 	})
 	b1Srv := makeBackend(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
-			"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":200,\"prompt_per_second\":400,\"predicted_n\":10,\"predicted_per_second\":20}}\n\n" +
+			"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":2048,\"prompt_per_second\":400,\"predicted_n\":10,\"predicted_per_second\":20}}\n\n" +
 			"data: [DONE]\n\n"))
 	})
 
 	prioKey := "prio-secret"
-	rawCfg := fmt.Sprintf(`
+	newRig := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		rawCfg := fmt.Sprintf(`
 poll_api_key_env: POLL
 affinity: {enabled: false}
 placement:
@@ -203,7 +254,6 @@ clients:
 backends:
   - name: b0
     url: %s
-    seed_decode_tok_per_s: 50
     health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
     capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
   - name: b1
@@ -213,53 +263,110 @@ backends:
     health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
     capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
 `, config.HashKey(prioKey), config.HashKey(userKey), b0Srv.URL, b1Srv.URL)
-
-	cfg, err := config.Parse([]byte(rawCfg), func(k string) string {
-		if k == "POLL" {
-			return pollKey
+		cfg, err := config.Parse([]byte(rawCfg), func(k string) string {
+			if k == "POLL" {
+				return pollKey
+			}
+			return ""
+		}, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return ""
-	}, os.ReadFile)
-	if err != nil {
-		t.Fatal(err)
+		clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+		bal := balancer.New(cfg, log, metrics.New())
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { bal.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, metrics.New()))
+		t.Cleanup(srv.Close)
+		return srv
 	}
-	clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	bal := balancer.New(cfg, log, metrics.New())
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { bal.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
-	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, metrics.New()))
-	t.Cleanup(srv.Close)
 
-	// 1. Non-streamed priority request lands on b0: must NOT teach b0 a prefill rate.
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, false, strings.Repeat("prompt ", 400))); got != "b0/priority" {
+	bigPrompt := strings.Repeat("abcdef ", 600) // > 4200 bytes -> > 1400 estimated tokens (>= 1024)
+
+	// Rig A: verify non-streamed skip, prompt_n==1 cache-hit skip (while learning decodeRate from timings),
+	// smallUncachedPrompt disconnect skip, and partial-stream disconnect wall-clock prefill learning!
+	srvA := newRig(t)
+	if got := backendOf(t, chat(context.Background(), t, srvA.URL, prioKey, false, bigPrompt)); got != "b0/priority" {
 		t.Fatalf("priority non-streamed went to %s, want b0/priority", got)
 	}
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after non-streamed")); got != "b1/scored" {
-		t.Fatalf("normal request after b0 non-streamed went to %s, want b1/scored (b0 prefill must still be unmeasured)", got)
+	// Mode 0: teaches b0 its decodeRate (100 tok/s) ONLY via timings.predicted_per_second, while
+	// skipping prefill because prompt_n == 1 < 1024. b0 still lacks prefill, so b1 still wins.
+	b0Mode.Store(0)
+	if got := backendOf(t, chat(context.Background(), t, srvA.URL, prioKey, true, bigPrompt)); got != "b0/priority" {
+		t.Fatalf("priority mode-0 stream went to %s, want b0/priority", got)
+	}
+	if got := backendOf(t, chat(context.Background(), t, srvA.URL, userKey, true, "still unmeasured prefill")); got != "b1/scored" {
+		t.Fatalf("after prompt_n==1 stream, normal request went to %s, want b1/scored", got)
 	}
 
-	// 2. Streamed priority request on b0 returning timings.prompt_n == 0 (100% cache hit):
-	// must ALSO not teach b0 a prefill rate!
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, true, strings.Repeat("cached ", 400))); got != "b0/priority" {
-		t.Fatalf("priority streamed went to %s, want b0/priority", got)
-	}
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after zero-prompt stream")); got != "b1/scored" {
-		t.Fatalf("normal request after b0 prompt_n==0 stream went to %s, want b1/scored", got)
+	// Mode 1: client disconnects after a prompt_n==1 chunk -> smallUncachedPrompt prevents fallback prefill learning!
+	b0Mode.Store(1)
+	cancelStreamAfterFirstChunk(t, srvA.URL, prioKey, bigPrompt, b0FirstChunk)
+	eventually(t, func() bool {
+		return backendOf(t, chat(context.Background(), t, srvA.URL, userKey, true, "check after mode-1 disconnect")) == "b1/scored"
+	})
+	if got := backendOf(t, chat(context.Background(), t, srvA.URL, userKey, true, "confirm still b1")); got != "b1/scored" {
+		t.Fatalf("after mode-1 small-prompt disconnect, normal request went to %s, want b1/scored", got)
 	}
 
-	// 3. Streamed priority request on b0 with timings.prompt_n > 0 teaches b0 its 2000/100 rates,
-	// so b0 is now measured and faster than b1 (400/20) and wins the next normal request.
-	b0EmitRealTimings.Store(true)
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, true, "uncached turn")); got != "b0/priority" {
-		t.Fatalf("priority uncached stream went to %s, want b0/priority", got)
+	// Mode 2: client disconnects after first byte on a timeless >=1024-token stream ->
+	// recordStreamPrefill teaches b0 its fast wall-clock prefill rate (> 100,000 -> clamped),
+	// combining with the decodeRate learned in Mode 0 so b0 now beats b1!
+	b0Mode.Store(2)
+	cancelStreamAfterFirstChunk(t, srvA.URL, prioKey, bigPrompt, b0FirstChunk)
+	eventually(t, func() bool {
+		return backendOf(t, chat(context.Background(), t, srvA.URL, userKey, false, "check after mode-2 disconnect")) == "b0/scored"
+	})
+	close(b0HoldDisconnect)
+
+	// Rig B: verify complete timeless stream (EOF fallback RecordTiming + decodeSpeed, e.g. /v1/messages)
+	// makes completely unseeded b0 measured and beats b1!
+	srvB := newRig(t)
+	b0Mode.Store(3)
+	if got := backendOf(t, chat(context.Background(), t, srvB.URL, prioKey, true, bigPrompt)); got != "b0/priority" {
+		t.Fatalf("priority mode-3 timeless stream went to %s, want b0/priority", got)
 	}
-	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after measured stream")); got != "b0/scored" {
-		t.Fatalf("normal request after b0 measured stream went to %s, want b0/scored", got)
+	if got := backendOf(t, chat(context.Background(), t, srvB.URL, userKey, false, "check after EOF fallback")); got != "b0/scored" {
+		t.Fatalf("after timeless EOF stream, normal request went to %s, want b0/scored", got)
 	}
+
+	// Rig C: verify 3-event stream with timings (prompt_n >= 1024, predicted_n >= 2) makes completely
+	// unseeded b0 measured strictly via answer.prefillRate() and answer.decodeRate()!
+	srvC := newRig(t)
+	b0Mode.Store(4)
+	if got := backendOf(t, chat(context.Background(), t, srvC.URL, prioKey, true, "short")); got != "b0/priority" {
+		t.Fatalf("priority mode-4 timings stream went to %s, want b0/priority", got)
+	}
+	if got := backendOf(t, chat(context.Background(), t, srvC.URL, userKey, false, "check after timings stream")); got != "b0/scored" {
+		t.Fatalf("after 3-event timings stream, normal request went to %s, want b0/scored", got)
+	}
+}
+
+func cancelStreamAfterFirstChunk(t *testing.T, baseURL, key, prompt string, firstChunk <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := fmt.Sprintf(`{"model":"m","stream":true,"max_tokens":64,"messages":[{"role":"user","content":%q}]}`, prompt)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	buf := make([]byte, 256)
+	_, _ = resp.Body.Read(buf)
+	<-firstChunk
+	cancel()
+	// Give the proxy handler a moment to observe the broken client write / context cancellation.
+	_, _ = io.Copy(io.Discard, resp.Body)
 }

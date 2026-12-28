@@ -541,13 +541,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	var answer answerTokens
 	streamed := resp.StatusCode < 400 && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	var firstEvent, lastEvent time.Time
-	recordPartialStreamPrefill := func() {
-		if streamed && ttftDone && !answer.zeroUncachedPrompt() {
-			if rate, ok := answer.prefillRate(); ok {
-				lease.RecordRates(rate, 0)
-			} else {
-				lease.RecordTiming(firstByteTTFT, 0)
-			}
+	recordStreamPrefill := func() {
+		if !streamed {
+			return
+		}
+		if rate, ok := answer.prefillRate(); ok {
+			lease.RecordRates(rate, 0)
+		} else if ttftDone && !answer.smallUncachedPrompt() {
+			lease.RecordTiming(firstByteTTFT, 0)
 		}
 	}
 	for {
@@ -571,24 +572,20 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			}
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
-				recordPartialStreamPrefill()
+				recordStreamPrefill()
 				rl.add("bytes", n, "error", "client disconnected during the response")
 				return 499, retryNone
 			}
 			n += int64(k)
 			if ferr := rc.Flush(); ferr != nil {
-				recordPartialStreamPrefill()
+				recordStreamPrefill()
 				rl.add("bytes", n, "error", "client disconnected during the response")
 				return 499, retryNone
 			}
 		}
 		if rerr == io.EOF {
 			if streamed {
-				if rate, ok := answer.prefillRate(); ok {
-					lease.RecordRates(rate, 0)
-				} else if ttftDone && !answer.zeroUncachedPrompt() {
-					lease.RecordTiming(firstByteTTFT, 0)
-				}
+				recordStreamPrefill()
 				// The whole answer arrived: its length in tokens, when the
 				// backend reported one, feeds the answer length the latency
 				// scorer expects. Events are no stand-in: an engine that
@@ -618,7 +615,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			break
 		}
 		if rerr != nil {
-			recordPartialStreamPrefill()
+			recordStreamPrefill()
 			rl.add("bytes", n)
 			if r.Context().Err() != nil {
 				rl.add("error", "client disconnected during the response")
