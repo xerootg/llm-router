@@ -846,6 +846,89 @@ func TestLeaseRecordTimingFeedsSignals(t *testing.T) {
 	}
 }
 
+// RecordTiming divides only the uncached prompt (l.prompt - l.Credit) by
+// post-queue TTFT, so a cache hit on an affinity continuation cannot inflate
+// the backend's estimated prefill throughput; a prompt covered completely by
+// credit leaves the prefill estimate untouched.
+func TestLeaseRecordTimingSubtractsCreditedCache(t *testing.T) {
+	b, _ := newTestBalancer(t, scoredBackends)
+	first := acquire(t, b, Ask{PromptTokens: 20000, NeedTokens: 21000, ConversationKey: "conv-1"})
+	first.RecordTiming(200*time.Second, 20)
+	first.Release(true)
+
+	// Continuation with 20k cached and 500 uncached tokens taking 5s -> 100 tok/s
+	// (EWMA: 100*0.75 + 100*0.25 = 100), not 20500/5s = 4100 tok/s.
+	cont := acquire(t, b, Ask{PromptTokens: 20500, NeedTokens: 21500, ConversationKey: "conv-1"})
+	if cont.Credit != 20000 {
+		t.Fatalf("continuation credit = %d, want 20000", cont.Credit)
+	}
+	cont.RecordTiming(5*time.Second, 20)
+	cont.Release(true)
+
+	sig := b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-100) > 1e-9 {
+		t.Fatalf("prefill rate after cached continuation = %v, want 100", sig["big"].PrefillTokS)
+	}
+
+	// Fully cached prompt (prompt <= credit): uncached == 0 teaches no prefill sample.
+	same := acquire(t, b, Ask{PromptTokens: 20000, NeedTokens: 21000, ConversationKey: "conv-1"})
+	same.RecordTiming(10*time.Millisecond, 30)
+	same.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-100) > 1e-9 {
+		t.Fatalf("fully cached turn altered prefill rate to %v, want 100", sig["big"].PrefillTokS)
+	}
+
+	// RecordRates folds direct engine timings and ignores zero components and passthrough.
+	direct := acquire(t, b, Ask{PromptTokens: 500, NeedTokens: 1000})
+	direct.RecordRates(200, 0)
+	direct.Release(true)
+	sig = b.signals.Signals(b.views(b.now()), Request{})
+	if math.Abs(sig["big"].PrefillTokS-125) > 1e-9 {
+		t.Fatalf("prefill rate after RecordRates(200, 0) = %v, want 125", sig["big"].PrefillTokS)
+	}
+}
+
+func TestSeedRatesScoreFromColdStart(t *testing.T) {
+	raw := `
+placement:
+  scorers:
+    latency: 2
+    queue: 1
+backends:
+  - name: fast
+    url: http://fast.example
+    reserve_slots: 1
+    seed_prefill_tok_per_s: 935
+    seed_decode_tok_per_s: 62
+    capacity: {disable_poll: true, fallback_slots: 5, fallback_slot_ctx: 1048576}
+  - name: slow
+    url: http://slow.example
+    reserve_slots: 1
+    seed_prefill_tok_per_s: 73
+    seed_decode_tok_per_s: 17.5
+    capacity: {disable_poll: true, fallback_slots: 5, fallback_slot_ctx: 1048576}
+`
+	b, _ := newTestBalancer(t, raw)
+	// Hold 3 slots on fast (leaving 1 non-reserved + 1 reserved = 2 free, 3 busy) while slow is idle.
+	var held []*Lease
+	for range 3 {
+		held = append(held, acquire(t, b, Ask{PromptTokens: 1000, NeedTokens: 2000}))
+	}
+	defer func() {
+		for _, h := range held {
+			h.Release(false)
+		}
+	}()
+
+	// Before any response has completed, seed rates let a 150k uncached prompt pick fast over idle slow.
+	big := acquire(t, b, Ask{PromptTokens: 150000, NeedTokens: 158192})
+	defer big.Release(false)
+	if big.Backend != "fast" {
+		t.Fatalf("150k prompt routed to %s with fast at 3/4 busy, want fast", big.Backend)
+	}
+}
+
 // The expected answer length starts at placement.expected_output_tokens and
 // follows the answers leases report; a passthrough lease teaches nothing.
 // Requests carry the current figure for the latency scorer to cap.

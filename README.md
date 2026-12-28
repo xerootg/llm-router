@@ -154,9 +154,13 @@ about. Known scorers:
   report instead.
 - `queue` — the live capacity picture: free slots against busy ones.
 - `latency` — the predicted seconds to a finished answer of the expected length, from the prefill
-  and decode rates the router has observed at that backend (an EWMA over its own measurements of
-  the responses it served there: prefill from the time to the first response byte, decode from the
-  streamed events); a backend with `signals: fwe` reports engine-measured rates instead while its
+  and decode rates the router has observed at that backend (an EWMA over streamed responses served
+  there, seeded optionally from per-backend `seed_prefill_tok_per_s` and `seed_decode_tok_per_s`:
+  prefill from `timings.prompt_per_second` when `timings.prompt_n > 0`, else the uncached prompt
+  estimate over post-queue time to the first streamed byte; decode from
+  `timings.predicted_per_second` when `timings.predicted_n >= 2`, else the span of the streamed
+  events; non-streamed responses arrive whole and do not feed either rate); a backend with
+  `signals: fwe` reports engine-measured rates instead while its
   signals body is usable, and the router does not mix in its own samples there. Each backend is
   predicted to prefill only the
   prompt its own cache does not hold (the same cache `prefix_cache` would weigh), and to decode the
@@ -182,10 +186,13 @@ about. Known scorers:
 `latency` already counts each backend's cache as prefill time saved, so `prefix_cache` and `latency`
 must not both be weighted: the router refuses such a config at load time. Weighting `prefix_cache`
 on top would count the same cache twice and keep a conversation on a much slower backend for a few
-percent of cached prompt. With rates to measure, weight `queue` and `latency` (the example uses
-`queue: 2, latency: 1`, so that a backend with no measured rates yet still gets requests when it is
-mostly idle and the measured ones are mostly busy); `prefix_cache` is for a fleet that does not
-weight `latency`.
+percent of cached prompt. When backends differ strongly in throughput, seed each backend's initial
+rates (`seed_prefill_tok_per_s`, `seed_decode_tok_per_s`) or publish `signals: fwe` and weight
+`latency` above `queue` (for example `latency: 2, queue: 1`, so a large uncached prompt still goes
+to a fast prefill backend that has a free slot even when several of its other slots are busy); use
+`queue` above `latency` (for example `queue: 2, latency: 1`) only for unseeded fleets where an
+unmeasured backend must win its first requests through idle headroom. `prefix_cache` is for a fleet
+that does not weight `latency`.
 
 `placement.affinity_margin` (default 0.05) is how much better a rival must score before a request
 leaves the backend whose cache holds its conversation prefix.

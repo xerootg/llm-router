@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xerootg/llm-router/internal/balancer"
@@ -138,5 +139,127 @@ func TestFweSignalsEndToEnd(t *testing.T) {
 	})
 	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, false, user)); got != "b0/scored" {
 		t.Errorf("request after the signals poll failed went to %s, want b0", got)
+	}
+}
+
+// Non-streamed answers arrive whole and must not teach prefill rates; streamed
+// answers feed engine-reported timings (and skip prefill rate updates on 100%
+// cache hits where timings.prompt_n == 0).
+func TestStreamedTimingsAndNonStreamedSkipEndToEnd(t *testing.T) {
+	makeBackend := func(handler http.HandlerFunc) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/slots":
+				_, _ = w.Write([]byte(`[{"id":0,"n_ctx":100000,"is_processing":false},{"id":1,"n_ctx":100000,"is_processing":false}]`))
+			default:
+				handler(w, r)
+			}
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+
+	var b0EmitRealTimings atomic.Bool
+	b0Srv := makeBackend(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if b0EmitRealTimings.Load() {
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":200,\"prompt_per_second\":2000,\"predicted_n\":10,\"predicted_per_second\":100}}\n\n" +
+				"data: [DONE]\n\n"))
+			return
+		}
+		// 100% cache hit (prompt_n == 0): must NOT record prompt_per_second into b0's prefill rate.
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"choices\":[],\"timings\":{\"cache_n\":4000,\"prompt_n\":0,\"prompt_per_second\":99999,\"predicted_n\":10,\"predicted_per_second\":50}}\n\n" +
+			"data: [DONE]\n\n"))
+	})
+	b1Srv := makeBackend(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"choices\":[],\"timings\":{\"cache_n\":0,\"prompt_n\":200,\"prompt_per_second\":400,\"predicted_n\":10,\"predicted_per_second\":20}}\n\n" +
+			"data: [DONE]\n\n"))
+	})
+
+	prioKey := "prio-secret"
+	rawCfg := fmt.Sprintf(`
+poll_api_key_env: POLL
+affinity: {enabled: false}
+placement:
+  scorers: {latency: 2, queue: 1}
+clients:
+  - {name: prio, key_sha256: %s, priority: true}
+  - {name: user, key_sha256: %s}
+backends:
+  - name: b0
+    url: %s
+    seed_decode_tok_per_s: 50
+    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
+    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
+  - name: b1
+    url: %s
+    seed_prefill_tok_per_s: 400
+    seed_decode_tok_per_s: 20
+    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}
+    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 100000}
+`, config.HashKey(prioKey), config.HashKey(userKey), b0Srv.URL, b1Srv.URL)
+
+	cfg, err := config.Parse([]byte(rawCfg), func(k string) string {
+		if k == "POLL" {
+			return pollKey
+		}
+		return ""
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients, err := cfg.ClientKeys(os.Getenv, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	bal := balancer.New(cfg, log, metrics.New())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { bal.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	srv := httptest.NewServer(proxy.New(cfg, bal, clients, log, metrics.New()))
+	t.Cleanup(srv.Close)
+
+	// 1. Non-streamed priority request lands on b0: must NOT teach b0 a prefill rate.
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, false, strings.Repeat("prompt ", 400))); got != "b0/priority" {
+		t.Fatalf("priority non-streamed went to %s, want b0/priority", got)
+	}
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after non-streamed")); got != "b1/scored" {
+		t.Fatalf("normal request after b0 non-streamed went to %s, want b1/scored (b0 prefill must still be unmeasured)", got)
+	}
+
+	// 2. Streamed priority request on b0 returning timings.prompt_n == 0 (100% cache hit):
+	// must ALSO not teach b0 a prefill rate!
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, true, strings.Repeat("cached ", 400))); got != "b0/priority" {
+		t.Fatalf("priority streamed went to %s, want b0/priority", got)
+	}
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after zero-prompt stream")); got != "b1/scored" {
+		t.Fatalf("normal request after b0 prompt_n==0 stream went to %s, want b1/scored", got)
+	}
+
+	// 3. Streamed priority request on b0 with timings.prompt_n > 0 teaches b0 its 2000/100 rates,
+	// so b0 is now measured and faster than b1 (400/20) and wins the next normal request.
+	b0EmitRealTimings.Store(true)
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, prioKey, true, "uncached turn")); got != "b0/priority" {
+		t.Fatalf("priority uncached stream went to %s, want b0/priority", got)
+	}
+	if got := backendOf(t, chat(context.Background(), t, srv.URL, userKey, true, "check after measured stream")); got != "b0/scored" {
+		t.Fatalf("normal request after b0 measured stream went to %s, want b0/scored", got)
 	}
 }

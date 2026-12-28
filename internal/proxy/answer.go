@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 )
 
 // maxCountLine bounds the data line answerTokens will parse. The chunks that
@@ -12,15 +13,23 @@ import (
 // answer text and stay far below it; a longer line is skipped unparsed.
 const maxCountLine = 64 << 10
 
-// answerTokens reads the length of a streamed answer, in tokens, from the
-// counts the backend reports in its chunks: usage.completion_tokens (sent
-// when the request asks for stream_options.include_usage) or
-// timings.predicted_n (llama-server's final chunk; an fwe engine's on the
-// final chunk by default), plus timings.cache_n, the prompt tokens an fwe
-// engine reused from the slot the request was pinned to. The last chunk with
-// a count wins, and within one chunk usage wins over timings. It only
-// reads: the bytes it is fed are the ones the proxy writes to the client,
-// untouched. The zero value starts at the first line of the stream.
+// minReportedDecodeTokens is the smallest timings.predicted_n for which
+// timings.predicted_per_second reflects real decode steps (token 0 comes from
+// prompt evaluation, so predicted_n == 1 can carry zero decode time).
+const minReportedDecodeTokens = 2
+
+// answerTokens reads the length and engine-measured throughput of a streamed
+// answer from the counts the backend reports in its chunks:
+// usage.completion_tokens (sent when the request asks for
+// stream_options.include_usage) or timings.predicted_n (llama-server's final
+// chunk; an fwe engine's on the final chunk by default), timings.cache_n (the
+// prompt tokens reused from cache), timings.prompt_n and
+// timings.prompt_per_second (uncached prefill throughput), and
+// timings.predicted_per_second (engine-measured decode throughput). The last
+// chunk with a count wins, and within one chunk usage wins over timings for
+// the token count. It only reads: the bytes it is fed are the ones the proxy
+// writes to the client, untouched. The zero value starts at the first line of
+// the stream.
 type answerTokens struct {
 	line []byte
 	// skip is set once the current line outgrows maxCountLine: the rest of
@@ -31,6 +40,13 @@ type answerTokens struct {
 	cacheN int
 	// cacheSet says a chunk carried timings.cache_n.
 	cacheSet bool
+	promptN  int
+	// promptNSet says a chunk carried a non-negative timings.prompt_n.
+	promptNSet  bool
+	prefillTokS float64
+	prefillSet  bool
+	decodeTokS  float64
+	decodeSet   bool
 }
 
 // feed reads one chunk of the stream.
@@ -72,15 +88,43 @@ func (a *answerTokens) cache() (int, bool) {
 	return a.cacheN, a.cacheSet
 }
 
-// chunkCounts is the part of a chunk that carries a token count.
+// prefillRate is the engine-reported uncached prefill rate
+// (timings.prompt_per_second), ok true only when timings.prompt_n > 0 and the
+// rate is finite and positive.
+func (a *answerTokens) prefillRate() (float64, bool) {
+	return a.prefillTokS, a.prefillSet
+}
+
+// zeroUncachedPrompt reports that a chunk carried timings.prompt_n == 0: the
+// whole prompt was served from the engine's KV cache, so there was no uncached
+// prefill work to estimate from wall-clock TTFT.
+func (a *answerTokens) zeroUncachedPrompt() bool {
+	return a.promptNSet && a.promptN == 0
+}
+
+// decodeRate is the engine-reported decode rate
+// (timings.predicted_per_second), ok true when timings.predicted_n >= 2 and
+// the rate is finite and positive.
+func (a *answerTokens) decodeRate() (float64, bool) {
+	return a.decodeTokS, a.decodeSet
+}
+
+// chunkCounts is the part of a chunk that carries a token count or timings.
 type chunkCounts struct {
 	Usage *struct {
 		CompletionTokens *int `json:"completion_tokens"`
 	} `json:"usage"`
 	Timings *struct {
-		PredictedN *int `json:"predicted_n"`
-		CacheN     *int `json:"cache_n"`
+		PromptN            *int     `json:"prompt_n"`
+		PromptPerSecond    *float64 `json:"prompt_per_second"`
+		PredictedN         *int     `json:"predicted_n"`
+		PredictedPerSecond *float64 `json:"predicted_per_second"`
+		CacheN             *int     `json:"cache_n"`
 	} `json:"timings"`
+}
+
+func finitePositive(v *float64) bool {
+	return v != nil && *v > 0 && !math.IsNaN(*v) && !math.IsInf(*v, 0)
 }
 
 // parse takes the count from one complete line, if it is a data line whose
@@ -105,7 +149,21 @@ func (a *answerTokens) parse(line []byte) {
 	case c.Timings != nil && c.Timings.PredictedN != nil && *c.Timings.PredictedN >= 0:
 		a.tokens, a.found = *c.Timings.PredictedN, true
 	}
-	if c.Timings != nil && c.Timings.CacheN != nil && *c.Timings.CacheN >= 0 {
+	if c.Timings == nil {
+		return
+	}
+	if c.Timings.CacheN != nil && *c.Timings.CacheN >= 0 {
 		a.cacheN, a.cacheSet = *c.Timings.CacheN, true
+	}
+	if c.Timings.PromptN != nil && *c.Timings.PromptN >= 0 {
+		a.promptN, a.promptNSet = *c.Timings.PromptN, true
+		if *c.Timings.PromptN > 0 && finitePositive(c.Timings.PromptPerSecond) {
+			a.prefillTokS, a.prefillSet = *c.Timings.PromptPerSecond, true
+		} else {
+			a.prefillTokS, a.prefillSet = 0, false
+		}
+	}
+	if c.Timings.PredictedN != nil && *c.Timings.PredictedN >= minReportedDecodeTokens && finitePositive(c.Timings.PredictedPerSecond) {
+		a.decodeTokS, a.decodeSet = *c.Timings.PredictedPerSecond, true
 	}
 }

@@ -98,22 +98,42 @@ func (l *Lease) Release(served bool) {
 	l.once.Do(func() { l.b.release(l, served) })
 }
 
-// RecordTiming reports what the response showed, so the placement signal
-// source's history tracks the backend: ttft is the time to the first response
-// byte (queue wait included) and decodePerStream the streamed decode rate in
-// tokens per second (0 when it was not measured). The prefill rate is
-// estimated as the prompt over the part of the ttft after the queue wait.
+// RecordTiming reports what a streamed response's wall clock showed, so the
+// placement signal source's history tracks the backend when the stream carried
+// no engine timings of its own: ttft is the time to the first response byte
+// (queue wait included) and decodePerStream the streamed decode rate in tokens
+// per second (0 when it was not measured). The prefill rate is estimated from
+// the uncached prompt only (l.prompt minus the cached prefix l.Credit the
+// decision counted on the backend) over the part of the ttft after the queue
+// wait; a request whose prompt was fully covered by the credited cache teaches
+// no prefill rate rather than counting cached tokens as raw prefill speed.
 // Passthrough requests take no slot and teach nothing; they are ignored.
 func (l *Lease) RecordTiming(ttft time.Duration, decodePerStream float64) {
 	if !l.tracked {
 		return
 	}
 	var s Sample
-	if l.prompt > 0 && ttft > l.Queued {
-		s.PrefillTokS = float64(l.prompt) / (ttft - l.Queued).Seconds()
+	uncached := max(l.prompt-l.Credit, 0)
+	if uncached > 0 && ttft > l.Queued {
+		s.PrefillTokS = float64(uncached) / (ttft - l.Queued).Seconds()
 	}
 	s.DecodeTokS = decodePerStream
 	l.b.RecordSample(l.Backend, s)
+}
+
+// RecordRates folds backend-reported prefill and decode rates (for example
+// timings.prompt_per_second and timings.predicted_per_second on the final SSE
+// chunk) directly into the placement signal source's history. A zero or
+// negative argument leaves that rate untouched. Passthrough requests are
+// ignored.
+func (l *Lease) RecordRates(prefillTokS, decodeTokS float64) {
+	if !l.tracked {
+		return
+	}
+	l.b.RecordSample(l.Backend, Sample{
+		PrefillTokS: max(prefillTokS, 0),
+		DecodeTokS:  max(decodeTokS, 0),
+	})
 }
 
 // RecordAnswer reports the length in tokens of a successful streamed answer,
@@ -236,6 +256,14 @@ func New(cfg *config.Config, log *slog.Logger, reg *metrics.Registry) *Balancer 
 			b.signals = b.fwe
 		} else {
 			b.signals = newLlamaSignals()
+		}
+		for _, bc := range cfg.Backends {
+			if bc.SeedPrefillTokS > 0 || bc.SeedDecodeTokS > 0 {
+				b.signals.Record(bc.Name, Sample{
+					PrefillTokS: bc.SeedPrefillTokS,
+					DecodeTokS:  bc.SeedDecodeTokS,
+				})
+			}
 		}
 	}
 	for i, bc := range cfg.Backends {

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -293,9 +294,16 @@ type Backend struct {
 	// router estimates them as it does without the contract. A backend that
 	// cannot answer the signals request earns no cache credit from it and is
 	// never sent a pin: the router falls back to its own estimates for it.
-	Signals  string   `yaml:"signals"`
-	Health   Health   `yaml:"health"`
-	Capacity Capacity `yaml:"capacity"`
+	Signals string `yaml:"signals"`
+	// SeedPrefillTokS and SeedDecodeTokS seed the backend's initial prefill
+	// and decode throughput estimates, in tokens per second, before the router
+	// has observed streamed traffic there (0, the default, leaves a rate
+	// unknown until it is observed). On a backend with signals: fwe they seed
+	// only the fallback estimator used while no usable signals body is stored.
+	SeedPrefillTokS float64  `yaml:"seed_prefill_tok_per_s"`
+	SeedDecodeTokS  float64  `yaml:"seed_decode_tok_per_s"`
+	Health          Health   `yaml:"health"`
+	Capacity        Capacity `yaml:"capacity"`
 
 	// APIKey is resolved from APIKeyEnv or the global PollAPIKeyEnv.
 	APIKey string `yaml:"-"`
@@ -536,6 +544,12 @@ func (c *Config) validate() error {
 		}
 		if b.MaxBusySlots < 0 {
 			errs = append(errs, fmt.Errorf("backend %q: max_busy_slots must be >= 0", b.Name))
+		}
+		if math.IsNaN(b.SeedPrefillTokS) || math.IsInf(b.SeedPrefillTokS, 0) || b.SeedPrefillTokS < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: seed_prefill_tok_per_s must be finite and >= 0", b.Name))
+		}
+		if math.IsNaN(b.SeedDecodeTokS) || math.IsInf(b.SeedDecodeTokS, 0) || b.SeedDecodeTokS < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: seed_decode_tok_per_s must be finite and >= 0", b.Name))
 		}
 		if b.Health.Initial != "up" && b.Health.Initial != "down" {
 			errs = append(errs, fmt.Errorf("backend %q: health.initial must be up or down", b.Name))
