@@ -249,7 +249,9 @@ On heterogeneous `--ctx-per-slot` backends, both credited matching and uncredite
 read `slots[].n_ctx`: slots smaller than the backend's largest slot whose window cannot hold the
 estimated prompt (`n_ctx <= prompt_tokens` for cache credit; `n_ctx < need_tokens` for uncredited
 pins) are skipped, and equal-credit ties prefer a fitting slot with smaller `n_ctx` before body
-order. A completion request sent without credit is pinned to an unspent fitting idle slot chosen
+order (a credited slot with `prompt_tokens < n_ctx < need_tokens` still reuses its resident cache,
+relying on the engine's active outgrow migration or stopping at `slot.n_ctx` if no larger slot is
+free when generation reaches the window boundary). A completion request sent without credit is pinned to an unspent fitting idle slot chosen
 to keep deep-context windows open and lose the least (smallest fitting `n_ctx` first, then nothing
 resident, then the fewest cached tokens, then the oldest admission, then the lowest id), so short
 requests do not occupy a deep-context slot while smaller slots fit. When every fitting idle slot

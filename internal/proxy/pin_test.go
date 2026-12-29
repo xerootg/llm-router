@@ -84,6 +84,7 @@ func TestReadSlotConflict(t *testing.T) {
 		{"slot conflict zero n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":0}}}`, "slot_ctx", 0, true},
 		{"slot conflict negative n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":-5}}}`, "slot_ctx", 0, true},
 		{"slot conflict float n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":204800.5}}}`, "slot_ctx", 0, true},
+		{"slot conflict quoted string n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":"204800"}}}`, "slot_ctx", 0, true},
 		{"slot conflict maxint n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":9223372036854775807}}}`, "slot_ctx", 0, true},
 		{"slot conflict string slot", `{"error":{"type":"slot_conflict","code":"slot_epoch","slot":"unexpected"}}`, "slot_epoch", 0, true},
 		{"slot conflict no code", `{"error":{"type":"slot_conflict"}}`, "", 0, true},

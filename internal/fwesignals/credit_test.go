@@ -5,6 +5,7 @@ package fwesignals
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -602,6 +603,12 @@ func TestCreditHeterogeneousSlotCtxAndBoundaries(t *testing.T) {
 	}
 	noNCtx := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
 		`{"id":0,"epoch":2,"state":"idle","cached_tokens":180000,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[180000]}}]}`)
+	if got, pin, ok := Credit(noNCtx, chain, Fit{}, nil); !ok || got != 180000 || pin.ID != 0 {
+		t.Fatalf("absent n_ctx without floor: credit=%d pin=%v ok=%v, want 180000 on slot 0", got, pin, ok)
+	}
+	if got, pin, ok := Credit(noNCtx, chain, Fit{PromptTokens: 250000, NeedTokens: 258192}, nil); !ok || got != 180000 || pin.ID != 0 {
+		t.Fatalf("absent n_ctx with prompt/need and no floor: credit=%d pin=%v ok=%v, want 180000 on slot 0", got, pin, ok)
+	}
 	if got, _, ok := Credit(noNCtx, chain, Fit{MinSlotCtx: 1}, nil); ok || got != 0 {
 		t.Fatalf("MinSlotCtx without HasNCtx: credit=%d ok=%v, want 0/false", got, ok)
 	}
@@ -633,6 +640,11 @@ func TestCreditTiePrefersFittingSmallerNCtx(t *testing.T) {
 			// Large output need (220000 > 204800): only slot 0 (1048576) fits NeedTokens, so slot 0 wins the tie.
 			if got, pin, ok := Credit(s, chain, Fit{PromptTokens: 180000, NeedTokens: 220000}, nil); !ok || got != 500 || pin.ID != 0 {
 				t.Errorf("large need tie: credit=%d pin=%v ok=%v, want 500 on slot 0 (1048576)", got, pin, ok)
+			}
+			// NeedTokens above the largest slot (1200000 > 1048576): slot 0 still counts as fitting
+			// because it equals the backend's largest window (slot.NCtx == top), so slot 0 still wins.
+			if got, pin, ok := Credit(s, chain, Fit{PromptTokens: 180000, NeedTokens: 1200000}, nil); !ok || got != 500 || pin.ID != 0 {
+				t.Errorf("need above top tie: credit=%d pin=%v ok=%v, want 500 on largest slot 0 (1048576)", got, pin, ok)
 			}
 		})
 	}
@@ -670,6 +682,27 @@ func TestPinForHeterogeneousSlotCtxAndTransitivity(t *testing.T) {
 	}
 	if pin, ok := PinFor(s, Fit{PromptTokens: 204800}, nil); !ok || pin.ID != 0 {
 		t.Fatalf("PromptTokens 204800 pin = %v/%v, want slot 0 (1048576)", pin, ok)
+	}
+	// NeedTokens above the backend's largest window (1200000 > 1048576), and PromptTokens == math.MaxInt:
+	// the largest slot (slot 0, 1048576 == top) still counts as fitting without integer overflow.
+	if pin, ok := PinFor(s, Fit{PromptTokens: 1000000, NeedTokens: 1200000}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("NeedTokens > top pin = %v/%v, want largest slot 0 (1048576)", pin, ok)
+	}
+	if pin, ok := PinFor(s, Fit{PromptTokens: math.MaxInt}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("PromptTokens MaxInt pin = %v/%v, want largest slot 0 (1048576)", pin, ok)
+	}
+	// Absent n_ctx without MinSlotCtx stays eligible in PinFor, including on a mixed body with positive need.
+	onlyAbsent := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":3,"state":"idle","cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}]}`)
+	if pin, ok := PinFor(onlyAbsent, Fit{}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("absent n_ctx PinFor(Fit{}) = %v/%v, want slot 0", pin, ok)
+	}
+	mixedNeed := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":1,"state":"idle","n_ctx":100,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":1,"epoch":2,"state":"idle","cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":2,"epoch":3,"state":"decode","n_ctx":500,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}]}`)
+	if pin, ok := PinFor(mixedNeed, Fit{NeedTokens: 150}, nil); !ok || pin.ID != 1 {
+		t.Fatalf("mixed absent n_ctx with NeedTokens=150: pin = %v/%v, want slot 1 (slot 0 n_ctx=100 < 150, slot 2 busy)", pin, ok)
 	}
 	// When all 204800 slots are spent, a small request falls back to the 1048576 slot.
 	spentSmall := func(id int64, _ uint64) bool { return id == 1 || id == 2 }

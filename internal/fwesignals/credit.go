@@ -145,8 +145,9 @@ func maxSlotNCtx(signals *Signals) int {
 }
 
 // fitNeed resolves the context window tokens an uncredited slot must offer:
-// at least fit.NeedTokens, fit.PromptTokens+1 (one token of generation room),
-// and fit.MinSlotCtx when any of the three is positive.
+// at least fit.NeedTokens and fit.PromptTokens+1 (one token of generation room)
+// when either is positive. Callers check fit.MinSlotCtx separately against
+// every slot, including the backend's largest slot.
 func fitNeed(fit Fit) int {
 	need := max(fit.NeedTokens, 0)
 	if fit.PromptTokens > 0 {
@@ -155,9 +156,6 @@ func fitNeed(fit Fit) int {
 		} else {
 			need = max(need, fit.PromptTokens+1)
 		}
-	}
-	if fit.MinSlotCtx > 0 {
-		need = max(need, fit.MinSlotCtx)
 	}
 	return need
 }

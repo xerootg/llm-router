@@ -355,7 +355,7 @@ backends:
 	chatA, chainA := conversation(t, "conversation A")
 	_, chainCold := conversation(t, "fresh conversation")
 
-	storeFwe(t, b, "slowfwe", engineBodyWithRates(t, 70, 16,
+	storeFwe(t, b, "slowfwe", engineBodyWithRates(t, 450, 55,
 		engineSlot{id: 0, epoch: 1, nCtx: 1048576},
 		engineSlot{id: 1, epoch: 2, nCtx: 204800, chat: chatA, cached: 180000},
 		engineSlot{id: 2, epoch: 1, nCtx: 204800},
@@ -394,11 +394,31 @@ backends:
 		t.Fatalf("190k warm decision = %+v, want slowfwe slot 1 with credit 180000", dWarmFit)
 	}
 
-	// 4. Once chatA outgrows 204800 (250k prompt), slowfwe's 204800 slot cannot admit it: slowfwe gets 0 credit
-	// and the request routes to fastfwe's 1048576 slot instead of cold-prefilling 250k tokens on slowfwe.
+	// 4. Once chatA outgrows 204800 (250k prompt), slowfwe's 204800 slot cannot admit it:
+	// with 180k phantom credit slowfwe (70k/450 = 155s) would beat fastfwe (250k/900 = 278s),
+	// whereas skipping the 204800 slot gives slowfwe 0 credit on slot 0 and routes to fastfwe.
 	b.mu.Lock()
-	dOutgrown := b.decideLocked(Ask{PromptTokens: 250000, NeedTokens: 258192, Chain: chainA, Pinnable: true}, *now)
+	viewsNow := b.views(*now)
+	sigPromptOnly := b.signals.Signals(viewsNow, Request{
+		PromptTokens: 250000,
+		NeedTokens:   0,
+		Chain:        chainA,
+		Pinnable:     true,
+	})
+	sigNeedOnly := b.signals.Signals(viewsNow, Request{
+		PromptTokens: 1000,
+		NeedTokens:   250000,
+		Chain:        chainCold,
+		Pinnable:     true,
+	})
+	dOutgrown := b.decideLocked(Ask{PromptTokens: 250000, NeedTokens: 250100, Chain: chainA, Pinnable: true}, *now)
 	b.mu.Unlock()
+	if sigPromptOnly["slowfwe"].CachedPrefix != 0 || sigPromptOnly["slowfwe"].Pin.ID != 0 {
+		t.Fatalf("PromptTokens-only signal on slowfwe = %+v, want credit 0 on slot 0 (1048576)", sigPromptOnly["slowfwe"])
+	}
+	if !sigNeedOnly["fastfwe"].Pinned || sigNeedOnly["fastfwe"].Pin.ID != 0 {
+		t.Fatalf("NeedTokens-only signal on fastfwe = %+v, want pin on slot 0 (1048576)", sigNeedOnly["fastfwe"])
+	}
 	if dOutgrown.Backend != "fastfwe" || !dOutgrown.Pinned || dOutgrown.Pin.ID != 0 || dOutgrown.Credit != 0 {
 		t.Fatalf("250k outgrown decision = %+v, want fastfwe slot 0 with credit 0", dOutgrown)
 	}
@@ -537,5 +557,27 @@ backends:
 	})
 	if dCacheFloor.Backend != "slow-idle" {
 		t.Fatalf("PrefixCache with MinSlotCtx=204801 picked %s, want slow-idle (100/204800 cache must not beat 4 free slots)", dCacheFloor.Backend)
+	}
+
+	// Exact MinSlotCtx-1 prompt floor boundary: a refusal on n_ctx=100 sets MinSlotCtx=101,
+	// meaning prompt >= 100 (not 101). A slot with CachedPrefix=100 therefore has 0 uncached
+	// prompt tokens in predictedSeconds and cache ratio 100/100 == 1.0 in score.
+	exactView := View{Name: "cached-100", Healthy: true, Free: []int{1000}, MaxCtx: 1000}
+	sec100, ok := predictedSeconds(
+		Request{PromptTokens: 10, NeedTokens: 10, MinSlotCtx: 101, ExpectedOutputTokens: 0},
+		BackendSignals{CachedPrefix: 100, PrefillTokS: 100, DecodeTokS: 100},
+	)
+	if !ok || sec100 != 0 {
+		t.Fatalf("predictedSeconds at MinSlotCtx=101, CachedPrefix=100 = %v/%v, want 0/true (prompt floor is 100, not 101)", sec100, ok)
+	}
+	sc100 := score(
+		exactView,
+		Request{PromptTokens: 10, NeedTokens: 10, MinSlotCtx: 101},
+		BackendSignals{FreeSlots: 1, CachedPrefix: 100},
+		ScorerWeights{PrefixCache: 1},
+		0,
+	)
+	if sc100 != 1.0 {
+		t.Fatalf("PrefixCache score at MinSlotCtx=101, CachedPrefix=100 = %v, want 1.0 (100/100)", sc100)
 	}
 }

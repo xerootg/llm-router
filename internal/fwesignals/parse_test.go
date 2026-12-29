@@ -4,6 +4,8 @@ package fwesignals
 
 import (
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -247,6 +249,15 @@ func TestParseAbsentFields(t *testing.T) {
 		}
 		if s.Slots[0].HasNCtx || s.Slots[0].NCtx != 0 {
 			t.Errorf("n_ctx %s read as %d/%v, want 0/false", name, s.Slots[0].NCtx, s.Slots[0].HasNCtx)
+		}
+	}
+	for _, pos := range []int{1, math.MaxInt} {
+		s, err := Parse([]byte(strings.Replace(good, `"n_ctx":32768`, `"n_ctx":`+strconv.Itoa(pos), 1)))
+		if err != nil {
+			t.Fatalf("n_ctx %d: parse: %v", pos, err)
+		}
+		if !s.Slots[0].HasNCtx || s.Slots[0].NCtx != pos {
+			t.Errorf("n_ctx %d read as %d/%v, want %d/true", pos, s.Slots[0].NCtx, s.Slots[0].HasNCtx, pos)
 		}
 	}
 	if s, err := Parse([]byte(`{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[{"id":0,"epoch":1}]}`)); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strconv"
 
 	"github.com/xerootg/llm-router/internal/fwesignals"
 )
@@ -120,11 +121,14 @@ func readSlotConflict(body []byte) (code string, slotNCtx int, ok bool) {
 	}
 	if len(c.Error.Slot) > 0 {
 		var slot struct {
-			NCtx json.Number `json:"n_ctx"`
+			NCtx json.RawMessage `json:"n_ctx"`
 		}
-		if json.Unmarshal(c.Error.Slot, &slot) == nil && slot.NCtx != "" {
-			if n, err := slot.NCtx.Int64(); err == nil && n > 0 && n < int64(math.MaxInt) {
-				slotNCtx = int(n)
+		if json.Unmarshal(c.Error.Slot, &slot) == nil {
+			raw := bytes.TrimSpace(slot.NCtx)
+			if len(raw) > 0 && raw[0] != '"' {
+				if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil && n > 0 && n < int64(math.MaxInt) {
+					slotNCtx = int(n)
+				}
 			}
 		}
 	}

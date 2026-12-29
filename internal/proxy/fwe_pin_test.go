@@ -982,3 +982,274 @@ func TestRepeatedSameSlotCtxConflictFallsBackUnpinned(t *testing.T) {
 		t.Fatalf("follow-up body = %s, want pin on slot 3 (slot 2 must stay spent after non-advancing slot_ctx)", allBodies[3])
 	}
 }
+
+// Covers the three conflict-code and floor-monotonicity edge invariants:
+//  1. A non-slot_ctx conflict (slot_epoch) carrying slot.n_ctx neither unspends
+//     the dead pin nor raises ask.MinSlotCtx (retry pins the next small slot).
+//  2. A slot_ctx conflict without slot.n_ctx keeps the refused pin spent so
+//     retry pins a different slot instead of re-sending the same pin.
+//  3. ask.MinSlotCtx is monotonically non-decreasing across retries: a later
+//     smaller slot_ctx n_ctx on another backend never lowers the learned floor.
+func TestSlotConflictEdgesNonCtxCodeMissingNCtxAndMonotonicFloor(t *testing.T) {
+	t.Run("non-slot_ctx ignores n_ctx and keeps pin spent", func(t *testing.T) {
+		slotCtxs := [3]int{1048576, 204800, 204800}
+		var mu sync.Mutex
+		epochs := map[int64]int{0: 4, 1: 5, 2: 4} // slot 1 already moved past frozen epoch 4
+		var seen []string
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		})
+		mux.HandleFunc("GET /slots", func(w http.ResponseWriter, _ *http.Request) {
+			var out []map[string]any
+			for i, c := range slotCtxs {
+				out = append(out, map[string]any{"id": i, "n_ctx": c, "is_processing": false})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		})
+		mux.HandleFunc("GET /fwe/v1/signals", func(w http.ResponseWriter, _ *http.Request) {
+			// Frozen view still shows slot 1 at epoch 4.
+			_, _ = fmt.Fprintf(w, `{"schema_version":5,"instance":%q,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[`+
+				`{"id":0,"state":"idle","n_ctx":1048576,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null},`+
+				`{"id":1,"state":"idle","n_ctx":204800,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null},`+
+				`{"id":2,"state":"idle","n_ctx":204800,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null}]}`, fweInstance)
+		})
+		mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var req struct {
+				FweSlot *fwesignals.Pin `json:"fwe_slot"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			mu.Lock()
+			seen = append(seen, string(raw))
+			if req.FweSlot != nil {
+				id := req.FweSlot.ID
+				if epochs[id] != int(req.FweSlot.Epoch) {
+					ep := epochs[id]
+					c := slotCtxs[id]
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					// Include n_ctx on a slot_epoch body: proxy must ignore n_ctx when code != "slot_ctx".
+					_, _ = fmt.Fprintf(w, `{"error":{"type":"slot_conflict","code":"slot_epoch","slot":{"id":%d,"epoch":%d,"busy":false,"n_ctx":%d}}}`, id, ep, c)
+					return
+				}
+				epochs[id]++
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+
+		var cfgYAML strings.Builder
+		fmt.Fprintf(&cfgYAML, "queue: {max_size: 4, timeout: 2s}\naffinity: {enabled: false}\n"+
+			"placement:\n  scorers: {prefix_cache: 10, queue: 1}\nclients:\n  - {name: vip, key_sha256: %s}\nbackends:\n"+
+			"  - name: b0\n    url: %s\n    signals: fwe\n    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}\n"+
+			"    capacity: {poll_interval: 20ms, poll_timeout: 200ms, fallback_slots: 3, fallback_slot_ctx: 1048576}\n",
+			config.HashKey(vipKey), srv.URL)
+		cfg, err := config.Parse([]byte(cfgYAML.String()), func(string) string { return "" }, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients, _ := cfg.ClientKeys(os.Getenv, os.ReadFile)
+		log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+		reg := metrics.New()
+		bal := balancer.New(cfg, log, reg)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { bal.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		proxySrv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
+		t.Cleanup(proxySrv.Close)
+		eventually(t, func() bool {
+			be := bal.Status().Backends[0]
+			return be.CapacityMode == "slots" && be.SignalsAgeMS != nil
+		})
+
+		resp := chat(context.Background(), t, proxySrv.URL, vipKey, false, "short prompt")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		mu.Lock()
+		bodies := append([]string(nil), seen...)
+		mu.Unlock()
+		if len(bodies) != 2 {
+			t.Fatalf("engine saw %d requests, want 2", len(bodies))
+		}
+		pinSlot1 := string(fwesignals.Pin{Instance: fweInstance, ID: 1, Epoch: 4}.JSON())
+		pinSlot2 := string(fwesignals.Pin{Instance: fweInstance, ID: 2, Epoch: 4}.JSON())
+		if !strings.Contains(bodies[0], `"fwe_slot":`+pinSlot1) {
+			t.Fatalf("attempt 1 = %s, want slot 1", bodies[0])
+		}
+		// Must retry on slot 2 (204800), NOT escalate to slot 0 (1048576) or re-pin slot 1!
+		if !strings.Contains(bodies[1], `"fwe_slot":`+pinSlot2) {
+			t.Fatalf("attempt 2 = %s, want slot 2 (204800) when slot_epoch carried n_ctx", bodies[1])
+		}
+	})
+
+	t.Run("slot_ctx without n_ctx keeps pin spent", func(t *testing.T) {
+		f := newFakeFwe(t)
+		r := newFweRig(t, f)
+		f.freeze()
+		f.mu.Lock()
+		f.conflictCode = "slot_ctx"
+		f.conflictSlotNCtx = 0 // omit slot.n_ctx
+		f.mu.Unlock()
+		// Only slot 2 moved on; slot 3 at epoch 3 is still valid.
+		f.advanceEpoch(2)
+
+		resp := chat(context.Background(), t, r.url, vipKey, false, "no n_ctx in slot_ctx")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		bodies := waitBodies(t, f, 2)
+		if len(bodies) != 2 {
+			t.Fatalf("engine saw %d requests, want 2", len(bodies))
+		}
+		pinSlot2 := string(fwesignals.Pin{Instance: fweInstance, ID: 2, Epoch: 3}.JSON())
+		pinSlot3 := string(fwesignals.Pin{Instance: fweInstance, ID: 3, Epoch: 3}.JSON())
+		if !strings.Contains(bodies[0], `"fwe_slot":`+pinSlot2) {
+			t.Fatalf("attempt 1 = %s, want slot 2", bodies[0])
+		}
+		// Without n_ctx, slot 2 must stay spent so attempt 2 moves to slot 3 in 1 retry.
+		if !strings.Contains(bodies[1], `"fwe_slot":`+pinSlot3) {
+			t.Fatalf("attempt 2 = %s, want slot 3 (slot 2 must stay spent when slot_ctx omits n_ctx)", bodies[1])
+		}
+	})
+
+	t.Run("MinSlotCtx floor never decreases across smaller slot_ctx conflict", func(t *testing.T) {
+		// Backend A holds a matching prefix on its idle 204800 slot 1 (while its 1048576 slot 0 is busy),
+		// so Attempt 1 routes to Backend A, receives 409 slot_ctx (n_ctx: 204800), and sets ask.MinSlotCtx=204801.
+		// Attempt 2 spills to Backend B ([1048576, 131072, 65536]) and pins slot 0 (1048576), which answers with a
+		// smaller 409 slot_ctx (n_ctx: 65536). Because ask.MinSlotCtx stays 204801 (max(204801, 65537)), Attempt 3
+		// on Backend B skips its idle 131072 slot 1 and goes unpinned immediately -> 200 OK.
+		const prompt = "monotonic floor check"
+		hashes, err := json.Marshal(fwesignals.Chain(chatBody(false, prompt), ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var muA, muB sync.Mutex
+		var seenA, seenB []string
+
+		muxA := http.NewServeMux()
+		muxA.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		})
+		muxA.HandleFunc("GET /slots", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `[{"id":0,"n_ctx":1048576,"is_processing":true},{"id":1,"n_ctx":204800,"is_processing":false}]`)
+		})
+		muxA.HandleFunc("GET /fwe/v1/signals", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"schema_version":5,"instance":%q,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":900,"decode_tok_s":[30]},"slots":[`+
+				`{"id":0,"state":"decode","n_ctx":1048576,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null},`+
+				`{"id":1,"state":"idle","n_ctx":204800,"cached_tokens":500,"epoch":4,"reuse":"full_resident_prefix","prefix":{"hashes":%s,"tokens":[500]}}]}`, fweInstance, hashes)
+		})
+		muxA.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			muA.Lock()
+			seenA = append(seenA, string(raw))
+			muA.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"id":1,"epoch":4,"busy":false,"n_ctx":204800}}}`)
+		})
+		srvA := httptest.NewServer(muxA)
+		t.Cleanup(srvA.Close)
+
+		muxB := http.NewServeMux()
+		muxB.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		})
+		muxB.HandleFunc("GET /slots", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `[{"id":0,"n_ctx":1048576,"is_processing":false},{"id":1,"n_ctx":131072,"is_processing":false},{"id":2,"n_ctx":65536,"is_processing":false}]`)
+		})
+		muxB.HandleFunc("GET /fwe/v1/signals", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"schema_version":5,"instance":%q,"draining":false,"queue_depth":0,"rates":{"prefill_tok_s":500,"decode_tok_s":[30]},"slots":[`+
+				`{"id":0,"state":"idle","n_ctx":1048576,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null},`+
+				`{"id":1,"state":"idle","n_ctx":131072,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null},`+
+				`{"id":2,"state":"idle","n_ctx":65536,"cached_tokens":0,"epoch":4,"reuse":"full_resident_prefix","prefix":null}]}`, fweInstance)
+		})
+		muxB.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var req struct {
+				FweSlot *fwesignals.Pin `json:"fwe_slot"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			muB.Lock()
+			seenB = append(seenB, string(raw))
+			muB.Unlock()
+			if req.FweSlot != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"id":0,"epoch":4,"busy":false,"n_ctx":65536}}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		})
+		srvB := httptest.NewServer(muxB)
+		t.Cleanup(srvB.Close)
+
+		var cfgYAML strings.Builder
+		fmt.Fprintf(&cfgYAML, "queue: {max_size: 4, timeout: 2s}\naffinity: {enabled: false}\n"+
+			"placement:\n  scorers: {prefix_cache: 10, queue: 1}\nclients:\n  - {name: user, key_sha256: %s}\nbackends:\n"+
+			"  - name: b0\n    url: %s\n    signals: fwe\n    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}\n"+
+			"    capacity: {poll_interval: 500ms, poll_timeout: 200ms, fallback_slots: 2, fallback_slot_ctx: 1048576}\n"+
+			"  - name: b1\n    url: %s\n    signals: fwe\n    health: {interval: 20ms, timeout: 200ms, fall: 2, rise: 2}\n"+
+			"    capacity: {poll_interval: 500ms, poll_timeout: 200ms, fallback_slots: 3, fallback_slot_ctx: 1048576}\n",
+			config.HashKey(userKey), srvA.URL, srvB.URL)
+		cfg, err := config.Parse([]byte(cfgYAML.String()), func(string) string { return "" }, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients, _ := cfg.ClientKeys(os.Getenv, os.ReadFile)
+		log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+		reg := metrics.New()
+		bal := balancer.New(cfg, log, reg)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { bal.Run(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		proxySrv := httptest.NewServer(proxy.New(cfg, bal, clients, log, reg))
+		t.Cleanup(proxySrv.Close)
+		eventually(t, func() bool {
+			st := bal.Status().Backends
+			return st[0].CapacityMode == "slots" && st[0].SignalsAgeMS != nil &&
+				st[1].CapacityMode == "slots" && st[1].SignalsAgeMS != nil
+		})
+
+		resp := chat(context.Background(), t, proxySrv.URL, userKey, false, prompt)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		muA.Lock()
+		gotA := append([]string(nil), seenA...)
+		muA.Unlock()
+		muB.Lock()
+		gotB := append([]string(nil), seenB...)
+		muB.Unlock()
+		if len(gotA) != 1 {
+			t.Fatalf("backend A saw %d requests, want 1", len(gotA))
+		}
+		if len(gotB) != 2 {
+			t.Fatalf("backend B saw %d requests, want 2 (slot 0 pin then unpinned)", len(gotB))
+		}
+		pinB0 := string(fwesignals.Pin{Instance: fweInstance, ID: 0, Epoch: 4}.JSON())
+		if !strings.Contains(gotB[0], `"fwe_slot":`+pinB0) {
+			t.Fatalf("backend B attempt 1 = %s, want pin on slot 0 (1048576)", gotB[0])
+		}
+		// Because ask.MinSlotCtx stayed 204801 (and did NOT drop to 65537), Backend B's 131072 slot 1 is skipped
+		// and Backend B's second request goes unpinned immediately after 1 conflict on B!
+		if strings.Contains(gotB[1], `"fwe_slot":`) {
+			t.Fatalf("backend B attempt 2 = %s, want unpinned (floor must stay 204801, not drop to 65537 and pin 131072)", gotB[1])
+		}
+	})
+}
