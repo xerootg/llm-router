@@ -240,29 +240,42 @@ that is spent earns nothing until a body shows the pin took effect or can no lon
 - A body from a different instance means the process restarted; every spent pin of that backend is
   dropped with it.
 - A lease released without the engine ever admitting its request (a connection error, any `4xx`
-  refusal other than a 409 slot conflict, a 503, a body the proxy cannot attach the pin to) gives
-  its pin back at once, so the slot can be chosen again without waiting for a poll.
+  refusal other than a 409 `slot_instance`/`slot_epoch`/`slot_busy` conflict, a 409 `slot_ctx`
+  refusal whose `error.slot.n_ctx` raises the request's slot-context floor, a 503, a body the
+  proxy cannot attach the pin to) gives its pin back at once, so the slot can be chosen again
+  without waiting for a poll.
 
-A completion request sent without credit is also pinned — to an unspent idle slot chosen to lose
-the least (nothing resident first, then the fewest cached tokens, then the oldest admission, then
-the lowest id) — so a new conversation spends only the slot it takes instead of making every slot's
-credit wait for it. When every idle slot is already spent, the request is sent unpinned with no credit. A
-request the engine refuses with a 409 naming a slot conflict is retried on the same backend, up to
-two conflicts, skipping the refused pair (which stays spent) so another unspent idle slot is pinned
-when one remains; after two conflicts the request is sent unpinned and uncredited — it still takes
-a slot at the engine's own choice. `llm_router_fwe_slot_conflicts_total` counts the conflicts, by
-backend and the engine's error code (unknown codes record as `other`). A finished streamed pinned
-request whose chunks report `timings.cache_n` below the prompt tokens the router credited is
-counted by `llm_router_fwe_credit_overcount_total` (non-streamed answers are not parsed): any
-positive count means the router counted on a slot that did not pay out.
+On heterogeneous `--ctx-per-slot` backends, both credited matching and uncredited slot selection
+read `slots[].n_ctx`: slots smaller than the backend's largest slot whose window cannot hold the
+estimated prompt (`n_ctx <= prompt_tokens` for cache credit; `n_ctx < need_tokens` for uncredited
+pins) are skipped, and equal-credit ties prefer a fitting slot with smaller `n_ctx` before body
+order. A completion request sent without credit is pinned to an unspent fitting idle slot chosen
+to keep deep-context windows open and lose the least (smallest fitting `n_ctx` first, then nothing
+resident, then the fewest cached tokens, then the oldest admission, then the lowest id), so short
+requests do not occupy a deep-context slot while smaller slots fit. When every fitting idle slot
+is already spent (or no idle slot fits), the request is sent unpinned with no credit. A request
+the engine refuses with a 409 naming a slot conflict is re-acquired up to two conflicts: for
+`slot_epoch`, `slot_busy`, and `slot_instance`, the refused pair stays spent so another unspent
+idle slot is pinned; for `slot_ctx` reporting `error.slot.n_ctx`, the request's minimum slot
+context floor rises above that `n_ctx` (skipping all slots up to that size on retry 1, or spilling
+and queueing if no larger slot is free on that backend) while returning the un-admitted pin for
+smaller requests. After two conflicts on a backend the request is sent there unpinned and
+uncredited — it still takes a slot at the engine's own choice. `llm_router_fwe_slot_conflicts_total`
+counts the conflicts, by backend and the engine's error code (`slot_instance`, `slot_epoch`,
+`slot_busy`, `slot_ctx`; unknown codes record as `other`). A finished streamed pinned request
+whose chunks report `timings.cache_n` below the prompt tokens the router credited is counted by
+`llm_router_fwe_credit_overcount_total` (non-streamed answers are not parsed): any positive count
+means the router counted on a slot that did not pay out.
 
-Pins ride only on the endpoints the contract defines `fwe_slot` for, `POST /v1/chat/completions`
-and `POST /v1/completions`: any other slot path (embeddings, rerank) is still placed by the
-engine's rates, but earns no cache credit and sends no `fwe_slot`, so a stream of such requests
-cannot spend the backend's slots. Every `4xx` refusal other than a 409 slot conflict — a 401, a
-404 for a path the engine does not serve, a 413 — plus a 503, a connection error, and a body the
-proxy cannot attach the pin to, give the pin back at once: each happens before the engine would
-run the request, so the slot the pin named was never taken.
+Pins ride only on `POST /v1/chat/completions` and `POST /v1/completions`: other slot paths (such
+as `POST /v1/messages`, whose turns reuse in-slot token prefixes at engine admission without
+publishing an OpenAI prefix chain, or embeddings and rerank) are still placed by the engine's
+rates, earn no signals cache credit, and send no `fwe_slot`, so a stream of such requests cannot
+spend the backend's slots. Every `4xx` refusal other than a 409 slot conflict — a 401, a 404 for
+a path the engine does not serve, a 413 — plus a 409 `slot_ctx` that raises the request's
+slot-context floor, a 503, a connection error, and a body the proxy cannot attach the pin to,
+give the pin back at once: each happens before the engine would run the request, so the slot the
+pin named was never taken.
 
 While the signals poll fails, the backend's stored signals body and spent pins are dropped until
 the next successful poll; the same drop happens when the backend's health changes or a request to

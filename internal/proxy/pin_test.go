@@ -76,19 +76,34 @@ func TestReadSlotConflict(t *testing.T) {
 		name string
 		body string
 		code string
+		nctx int
 		want bool
 	}{
-		{"slot conflict", `{"error":{"type":"slot_conflict","code":"slot_epoch"}}`, "slot_epoch", true},
-		{"slot conflict no code", `{"error":{"type":"slot_conflict"}}`, "", true},
-		{"other error", `{"error":{"type":"bad_request","code":"x"}}`, "", false},
-		{"no error member", `{"message":"gone"}`, "", false},
-		{"empty", ``, "", false},
+		{"slot conflict", `{"error":{"type":"slot_conflict","code":"slot_epoch"}}`, "slot_epoch", 0, true},
+		{"slot conflict with n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"id":1,"epoch":4,"busy":false,"n_ctx":204800}}}`, "slot_ctx", 204800, true},
+		{"slot conflict zero n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":0}}}`, "slot_ctx", 0, true},
+		{"slot conflict negative n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":-5}}}`, "slot_ctx", 0, true},
+		{"slot conflict float n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":204800.5}}}`, "slot_ctx", 0, true},
+		{"slot conflict maxint n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":9223372036854775807}}}`, "slot_ctx", 0, true},
+		{"slot conflict string slot", `{"error":{"type":"slot_conflict","code":"slot_epoch","slot":"unexpected"}}`, "slot_epoch", 0, true},
+		{"slot conflict no code", `{"error":{"type":"slot_conflict"}}`, "", 0, true},
+		{"other error", `{"error":{"type":"bad_request","code":"x"}}`, "", 0, false},
+		{"no error member", `{"message":"gone"}`, "", 0, false},
+		{"empty", ``, "", 0, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			code, ok := readSlotConflict([]byte(row.body))
-			if ok != row.want || code != row.code {
-				t.Fatalf("readSlotConflict(%q) = %q, %v, want %q, %v", row.body, code, ok, row.code, row.want)
+			code, nctx, ok := readSlotConflict([]byte(row.body))
+			if ok != row.want || code != row.code || nctx != row.nctx {
+				t.Fatalf("readSlotConflict(%q) = %q, %d, %v, want %q, %d, %v", row.body, code, nctx, ok, row.code, row.nctx, row.want)
 			}
 		})
+	}
+	for _, known := range []string{"slot_instance", "slot_epoch", "slot_busy", "slot_ctx"} {
+		if got := conflictCode(known); got != known {
+			t.Fatalf("conflictCode(%q) = %q, want %q", known, got, known)
+		}
+	}
+	if got := conflictCode("unknown_code"); got != "other" {
+		t.Fatalf("conflictCode(unknown) = %q, want other", got)
 	}
 }

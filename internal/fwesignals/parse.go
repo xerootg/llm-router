@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"unicode/utf8"
 )
@@ -85,6 +86,11 @@ type Slot struct {
 	// grant could not be recorded against it.
 	ID    int64
 	HasID bool
+	// NCtx is the slot's context window in tokens. A non-number (including
+	// null) or a number that is not an int64 integer literal is a parse
+	// error. HasNCtx is false when the field is absent or not positive.
+	NCtx    int
+	HasNCtx bool
 	// CachedTokens is the token count the slot reports as resident. A
 	// non-number other than null, or a number that is not an int64 integer
 	// literal, is a parse error. HasCached is false when the field is
@@ -259,6 +265,18 @@ func decodeSlot(dec *json.Decoder, slot *Slot) error {
 			}
 			if id >= 0 {
 				slot.ID, slot.HasID = id, true
+			}
+		case "n_ctx":
+			n, err := jsonNumber(dec)
+			if err != nil {
+				return fmt.Errorf("slot n_ctx: %w", err)
+			}
+			ctx, err := n.Int64()
+			if err != nil {
+				return fmt.Errorf("slot n_ctx: %s is not an integer", n.String())
+			}
+			if ctx > 0 && ctx <= int64(math.MaxInt) {
+				slot.NCtx, slot.HasNCtx = int(ctx), true
 			}
 		case "cached_tokens":
 			n, ok, err := numberOrNil(dec)

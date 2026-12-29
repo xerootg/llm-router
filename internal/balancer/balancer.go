@@ -48,6 +48,9 @@ type Ask struct {
 	// request's decision (the router has stopped pinning them for it). Set
 	// by the proxy path when a backend kept refusing the request's pin.
 	Unpinned map[string]bool
+	// MinSlotCtx is a strict lower bound on slot n_ctx learned from a 409
+	// slot_ctx refusal (refused_n_ctx + 1); 0 before any refusal.
+	MinSlotCtx int
 }
 
 // Lease is a granted backend for one request. Release it when the response ends.
@@ -614,6 +617,7 @@ func (b *Balancer) request(a Ask, now time.Time) Request {
 	r := Request{
 		PromptTokens: a.PromptTokens,
 		NeedTokens:   a.NeedTokens,
+		MinSlotCtx:   a.MinSlotCtx,
 		Priority:     a.Priority,
 		Affinity:     be,
 		Exclude:      a.Exclude,
@@ -678,8 +682,8 @@ func (b *Balancer) grantLocked(d Decision, a Ask, now time.Time) *Lease {
 		b:        b,
 		be:       be,
 		start:    now,
-		need:     max(a.NeedTokens, a.PromptTokens),
-		prompt:   a.PromptTokens,
+		need:     max(a.NeedTokens, a.PromptTokens, a.MinSlotCtx),
+		prompt:   max(a.PromptTokens, a.MinSlotCtx-1),
 		convKey:  a.ConversationKey,
 		tracked:  !a.Passthrough,
 		priority: a.Priority,

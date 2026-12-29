@@ -91,9 +91,9 @@ func TestEngineAcceptance(t *testing.T) {
 			}
 			// The placement a spec-following router computes: credited, or
 			// pinned to the uncredited choice at credit 0.
-			credit, pin, ok := Credit(signals, chain, nil)
+			credit, pin, ok := Credit(signals, chain, Fit{}, nil)
 			if !ok {
-				pin, ok = PinFor(signals, nil)
+				pin, ok = PinFor(signals, Fit{}, nil)
 			}
 			if credit != r.Credit {
 				t.Errorf("credit %d, the engine's reference router computed %d", credit, r.Credit)
@@ -207,7 +207,7 @@ func TestEngineReorderRecords(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the engine's signals body does not parse: %v", err)
 			}
-			credit, pin, ok := Credit(signals, Chain([]byte(r.GBody), ""), nil)
+			credit, pin, ok := Credit(signals, Chain([]byte(r.GBody), ""), Fit{}, nil)
 			if credit != r.Credit {
 				t.Errorf("credit %d, the engine's reference router computed %d", credit, r.Credit)
 			}

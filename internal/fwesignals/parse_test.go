@@ -37,6 +37,9 @@ func TestParseGood(t *testing.T) {
 	if !slot.HasID || slot.ID != 0 {
 		t.Errorf("slot id = %d/%v, want 0", slot.ID, slot.HasID)
 	}
+	if !slot.HasNCtx || slot.NCtx != 32768 {
+		t.Errorf("slot n_ctx = %d/%v, want 32768/true", slot.NCtx, slot.HasNCtx)
+	}
 	if slot.State != "idle" {
 		t.Errorf("slot state = %q, want idle", slot.State)
 	}
@@ -99,6 +102,7 @@ func TestParseRejectsDuplicateKeys(t *testing.T) {
 		{"top level", `{"schema_version":5,"schema_version":5,"draining":false}`},
 		{"instance", `{"schema_version":5,"instance":"9c41e07a5b3d2f18","instance":"9c41e07a5b3d2f18","draining":false}`},
 		{"slot level", `{"schema_version":5,"draining":false,"slots":[{"id":0,"id":1,"state":"idle"}]}`},
+		{"slot n_ctx", `{"schema_version":5,"draining":false,"slots":[{"id":0,"n_ctx":1024,"n_ctx":2048,"state":"idle"}]}`},
 		{"epoch", `{"schema_version":5,"draining":false,"slots":[{"id":0,"epoch":1,"epoch":2,"state":"idle"}]}`},
 		{"prefix level", `{"schema_version":5,"draining":false,"slots":[{"id":0,"prefix":{"hashes":[],"hashes":["x"]}}]}`},
 		{"rates level", `{"schema_version":5,"draining":false,"rates":{"prefill_tok_s":1,"prefill_tok_s":2}}`},
@@ -122,6 +126,11 @@ func TestParseRejectsMalformed(t *testing.T) {
 		{"instance not a string", strings.Replace(good, `"instance":"9c41e07a5b3d2f18"`, `"instance":5`, 1)},
 		{"null instance", strings.Replace(good, `"instance":"9c41e07a5b3d2f18"`, `"instance":null`, 1)},
 		{"non-integer slot id", strings.Replace(good, `"id":0`, `"id":0.5`, 1)},
+		{"null slot n_ctx", strings.Replace(good, `"n_ctx":32768`, `"n_ctx":null`, 1)},
+		{"string slot n_ctx", strings.Replace(good, `"n_ctx":32768`, `"n_ctx":"32768"`, 1)},
+		{"fractional slot n_ctx", strings.Replace(good, `"n_ctx":32768`, `"n_ctx":32768.5`, 1)},
+		{"exponent slot n_ctx", strings.Replace(good, `"n_ctx":32768`, `"n_ctx":1e5`, 1)},
+		{"overflow slot n_ctx", strings.Replace(good, `"n_ctx":32768`, `"n_ctx":99999999999999999999`, 1)},
 		{"epoch not a number", strings.Replace(good, `"epoch":1`, `"epoch":"1"`, 1)},
 		{"null epoch", strings.Replace(good, `"epoch":1`, `"epoch":null`, 1)},
 		{"state not a string", strings.Replace(good, `"state":"idle"`, `"state":1`, 1)},
@@ -231,6 +240,20 @@ func TestParseAbsentFields(t *testing.T) {
 	if s.Slots[0].HasID {
 		t.Errorf("negative id read as %d, want no id", s.Slots[0].ID)
 	}
+	for name, nctx := range map[string]string{"zero": "0", "negative": "-1"} {
+		s, err := Parse([]byte(strings.Replace(good, `"n_ctx":32768`, `"n_ctx":`+nctx, 1)))
+		if err != nil {
+			t.Fatalf("n_ctx %s: parse: %v", name, err)
+		}
+		if s.Slots[0].HasNCtx || s.Slots[0].NCtx != 0 {
+			t.Errorf("n_ctx %s read as %d/%v, want 0/false", name, s.Slots[0].NCtx, s.Slots[0].HasNCtx)
+		}
+	}
+	if s, err := Parse([]byte(`{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[{"id":0,"epoch":1}]}`)); err != nil {
+		t.Fatalf("omitted n_ctx: parse: %v", err)
+	} else if s.Slots[0].HasNCtx {
+		t.Errorf("omitted n_ctx read as HasNCtx=true (%d)", s.Slots[0].NCtx)
+	}
 }
 
 // The numbers Parse reads survive a JSON round trip exactly: the body is
@@ -262,7 +285,7 @@ func TestNegativeCachedTokensEarnNothing(t *testing.T) {
 		t.Fatalf("a negative count must still parse as a count")
 	}
 	chain := []string{"a1b2c3d4e5f60718"}
-	if credit, _, ok := Credit(s, chain, nil); ok || credit != 0 {
+	if credit, _, ok := Credit(s, chain, Fit{}, nil); ok || credit != 0 {
 		t.Errorf("credit = %d, want none for a negative count", credit)
 	}
 }
@@ -298,7 +321,7 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tokens, _, ok := Credit(base, chain, nil); !ok || tokens != 140 {
+	if tokens, _, ok := Credit(base, chain, Fit{}, nil); !ok || tokens != 140 {
 		t.Fatalf("good earns %d, want 140: the rows below would prove nothing", tokens)
 	}
 	for _, lit := range []string{"5.0", "5e0", "50e-1"} {
@@ -314,7 +337,7 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 			if s.Usable() {
 				t.Errorf("schema_version %s is usable, want only the literal 5", lit)
 			}
-			if tokens, _, _ := Credit(s, chain, nil); tokens != 0 {
+			if tokens, _, _ := Credit(s, chain, Fit{}, nil); tokens != 0 {
 				t.Errorf("schema_version %s earns %d, want 0", lit, tokens)
 			}
 		})
@@ -348,7 +371,7 @@ func TestParseRefusesWhatTheReferenceRefuses(t *testing.T) {
 			t.Errorf("%s: %v", ok, err)
 			continue
 		}
-		if tokens, _, _ := Credit(s, chain, nil); tokens != 140 {
+		if tokens, _, _ := Credit(s, chain, Fit{}, nil); tokens != 140 {
 			t.Errorf("%s: earns %d, want 140", ok, tokens)
 		}
 	}

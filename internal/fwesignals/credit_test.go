@@ -240,7 +240,7 @@ func TestRouterCreditNeverOvercounts(t *testing.T) {
 				t.Fatalf("parse signals: %v", err)
 			}
 			chain := Chain([]byte(r.followUp), "")
-			credit, _, _ := Credit(parsed, chain, nil)
+			credit, _, _ := Credit(parsed, chain, Fit{}, nil)
 			// What the server reuses for the follow-up: the reported count
 			// when the row says the conversation continues on the slot,
 			// nothing when the spec takes the prefix away.
@@ -269,7 +269,7 @@ func creditOf(body []byte, chain []string) (int, Pin, bool) {
 	if err != nil {
 		return 0, Pin{}, false
 	}
-	return Credit(parsed, chain, nil)
+	return Credit(parsed, chain, Fit{}, nil)
 }
 
 // ratesOf parses a signals body and reads its rates. A body that does not
@@ -362,12 +362,12 @@ func TestCreditRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse full: %v", err)
 	}
-	if got, _, _ := Credit(parsed, nil, nil); got != 0 {
+	if got, _, _ := Credit(parsed, nil, Fit{}, nil); got != 0 {
 		t.Errorf("a request without a chain must earn no credit")
 	}
 	// A spent slot earns nothing: the router has already sent a request
 	// pinned there and does not know the pair free again.
-	if got, _, _ := Credit(parsed, chain, func(id int64, epoch uint64) bool { return id == 0 && epoch == 1 }); got != 0 {
+	if got, _, _ := Credit(parsed, chain, Fit{}, func(id int64, epoch uint64) bool { return id == 0 && epoch == 1 }); got != 0 {
 		t.Errorf("a spent slot must earn no credit")
 	}
 	// The largest matching slot wins.
@@ -463,22 +463,22 @@ func TestCreditSkipsSpentAndBusy(t *testing.T) {
 	}
 	spent := map[[2]any]bool{}
 	mark := func(id int64, epoch uint64) bool { return spent[[2]any{id, epoch}] }
-	credit, pin, ok := Credit(parsed, chain, mark)
+	credit, pin, ok := Credit(parsed, chain, Fit{}, mark)
 	if !ok || credit != 300 || pin.ID != 1 || pin.Epoch != 12 || pin.Instance != "9c41e07a5b3d2f18" {
 		t.Errorf("credit = %d on %s, want 300 on slot 1 at epoch 12", credit, pin.JSON())
 	}
 	spent[[2]any{int64(1), uint64(12)}] = true
-	credit, pin, ok = Credit(parsed, chain, mark)
+	credit, pin, ok = Credit(parsed, chain, Fit{}, mark)
 	if !ok || credit != 200 || pin.ID != 2 {
 		t.Errorf("with slot 1 spent: credit = %d on slot %d, want 200 on slot 2", credit, pin.ID)
 	}
 	spent[[2]any{int64(2), uint64(13)}] = true
-	credit, pin, ok = Credit(parsed, chain, mark)
+	credit, pin, ok = Credit(parsed, chain, Fit{}, mark)
 	if !ok || credit != 100 || pin.ID != 0 {
 		t.Errorf("with slots 1 and 2 spent: credit = %d on slot %d, want 100 on slot 0", credit, pin.ID)
 	}
 	spent[[2]any{int64(0), uint64(11)}] = true
-	if _, _, ok = Credit(parsed, chain, mark); ok {
+	if _, _, ok = Credit(parsed, chain, Fit{}, mark); ok {
 		t.Errorf("with every idle slot spent, credit must find nothing")
 	}
 	// A matching slot a request already runs in (state prefill) never wins,
@@ -489,7 +489,7 @@ func TestCreditSkipsSpentAndBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse busy: %v", err)
 	}
-	if _, _, ok = Credit(parsedBusy, chain, nil); ok {
+	if _, _, ok = Credit(parsedBusy, chain, Fit{}, nil); ok {
 		t.Errorf("a slot mid-request must earn no credit")
 	}
 }
@@ -510,22 +510,22 @@ func TestPinForOrder(t *testing.T) {
 	}
 	spent := map[[2]any]bool{}
 	mark := func(id int64, epoch uint64) bool { return spent[[2]any{id, epoch}] }
-	pin, ok := PinFor(parsed, mark)
+	pin, ok := PinFor(parsed, Fit{}, mark)
 	if !ok || pin.ID != 2 || pin.Epoch != 3 || pin.Instance != "9c41e07a5b3d2f18" {
 		t.Errorf("pin = %s, want slot 2 at epoch 3", pin.JSON())
 	}
 	spent[[2]any{int64(2), uint64(3)}] = true
-	pin, ok = PinFor(parsed, mark)
+	pin, ok = PinFor(parsed, Fit{}, mark)
 	if !ok || pin.ID != 1 || pin.Epoch != 7 {
 		t.Errorf("with slot 2 spent: pin = %s, want slot 1 at epoch 7", pin.JSON())
 	}
 	spent[[2]any{int64(1), uint64(7)}] = true
-	pin, ok = PinFor(parsed, mark)
+	pin, ok = PinFor(parsed, Fit{}, mark)
 	if !ok || pin.ID != 0 || pin.Epoch != 9 {
 		t.Errorf("with slots 1 and 2 spent: pin = %s, want slot 0 at epoch 9", pin.JSON())
 	}
 	spent[[2]any{int64(0), uint64(9)}] = true
-	if _, ok = PinFor(parsed, mark); ok {
+	if _, ok = PinFor(parsed, Fit{}, mark); ok {
 		t.Errorf("with every idle slot spent, there is no uncredited choice")
 	}
 }
@@ -541,7 +541,7 @@ func TestPinForPrefersSmallerCacheOverOlderEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	pin, ok := PinFor(parsed, func(int64, uint64) bool { return false })
+	pin, ok := PinFor(parsed, Fit{}, func(int64, uint64) bool { return false })
 	if !ok || pin.ID != 1 || pin.Epoch != 9 {
 		t.Errorf("pin = %s, want the 10-token slot 1 at epoch 9 over the older 90-token slot 0", pin.JSON())
 	}
@@ -559,4 +559,169 @@ func TestCreditTieTakesFirstInBodyOrder(t *testing.T) {
 	if !ok || got != 50 || pin.ID != 0 || pin.Epoch != 1 {
 		t.Errorf("credit = %d pin %s ok %v, want 50 on the first slot, id 0 epoch 1", got, pin.JSON(), ok)
 	}
+}
+
+func TestCreditHeterogeneousSlotCtxAndBoundaries(t *testing.T) {
+	chain := []string{"a1b2c3d4e5f60718"}
+	// Heterogeneous pool: slot 0 is 1048576 (empty), slot 1 is 204800 holding 180000 cached tokens.
+	hetero := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":1,"state":"idle","n_ctx":1048576,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":180000,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[180000]}}]}`)
+
+	// PromptTokens == slot.NCtx - 1 (even with NeedTokens > slot.NCtx from a generous max_tokens)
+	// still credits slot 1: the engine admits prompt_len < slot.n_ctx and can migrate on outgrow.
+	if got, pin, ok := Credit(hetero, chain, Fit{PromptTokens: 204799, NeedTokens: 237567}, nil); !ok || got != 180000 || pin.ID != 1 {
+		t.Fatalf("prompt 204799 need 237567: credit=%d pin=%v ok=%v, want 180000 on slot 1", got, pin, ok)
+	}
+	// PromptTokens == slot.NCtx cannot leave 1 token of generation room in slot 1: must skip slot 1.
+	if got, _, ok := Credit(hetero, chain, Fit{PromptTokens: 204800, NeedTokens: 204816}, nil); ok || got != 0 {
+		t.Fatalf("prompt 204800: credit=%d ok=%v, want 0/false (outgrew 204800 slot)", got, ok)
+	}
+	// Even when the 1048576 slot is busy ("decode"), maxSlotNCtx still sees 1048576 so the idle
+	// 204800 slot is recognized as non-maximal and skipped for a 250000-token prompt.
+	busyTop := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":5,"state":"decode","n_ctx":1048576,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":180000,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[180000]}}]}`)
+	if got, _, ok := Credit(busyTop, chain, Fit{PromptTokens: 250000, NeedTokens: 258192}, nil); ok || got != 0 {
+		t.Fatalf("busy largest slot: credit=%d ok=%v, want 0/false", got, ok)
+	}
+
+	// On a uniform backend (slot.NCtx == top), an overestimated PromptTokens within reject slack
+	// does NOT discard cache credit (only MinSlotCtx from an actual 409 slot_ctx refusal does).
+	uniform := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":180000,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[180000]}},`+
+		`{"id":1,"epoch":3,"state":"idle","n_ctx":204800,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}]}`)
+	if got, pin, ok := Credit(uniform, chain, Fit{PromptTokens: 215000, NeedTokens: 223192}, nil); !ok || got != 180000 || pin.ID != 0 {
+		t.Fatalf("uniform overestimate: credit=%d pin=%v ok=%v, want 180000 on slot 0", got, pin, ok)
+	}
+	if got, pin, ok := Credit(uniform, chain, Fit{MinSlotCtx: 204800}, nil); !ok || got != 180000 || pin.ID != 0 {
+		t.Fatalf("MinSlotCtx == 204800: credit=%d pin=%v ok=%v, want 180000 on slot 0", got, pin, ok)
+	}
+	if got, _, ok := Credit(uniform, chain, Fit{MinSlotCtx: 204801}, nil); ok || got != 0 {
+		t.Fatalf("MinSlotCtx == 204801: credit=%d ok=%v, want 0/false", got, ok)
+	}
+	noNCtx := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":2,"state":"idle","cached_tokens":180000,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[180000]}}]}`)
+	if got, _, ok := Credit(noNCtx, chain, Fit{MinSlotCtx: 1}, nil); ok || got != 0 {
+		t.Fatalf("MinSlotCtx without HasNCtx: credit=%d ok=%v, want 0/false", got, ok)
+	}
+}
+
+func TestCreditTiePrefersFittingSmallerNCtx(t *testing.T) {
+	chain := []string{"a1b2c3d4e5f60718"}
+	for _, order := range []struct {
+		name  string
+		slots string
+	}{
+		{
+			"big first",
+			`{"id":0,"epoch":1,"state":"idle","n_ctx":1048576,"cached_tokens":500,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[500]}},` +
+				`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":500,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[500]}}`,
+		},
+		{
+			"small first",
+			`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":500,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[500]}},` +
+				`{"id":0,"epoch":1,"state":"idle","n_ctx":1048576,"cached_tokens":500,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[500]}}`,
+		},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			s := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+order.slots+`]}`)
+			// Small request: both fit NeedTokens, so the smaller 204800 slot (id 1) wins the tie.
+			if got, pin, ok := Credit(s, chain, Fit{PromptTokens: 2000, NeedTokens: 10000}, nil); !ok || got != 500 || pin.ID != 1 {
+				t.Errorf("small request tie: credit=%d pin=%v ok=%v, want 500 on slot 1 (204800)", got, pin, ok)
+			}
+			// Large output need (220000 > 204800): only slot 0 (1048576) fits NeedTokens, so slot 0 wins the tie.
+			if got, pin, ok := Credit(s, chain, Fit{PromptTokens: 180000, NeedTokens: 220000}, nil); !ok || got != 500 || pin.ID != 0 {
+				t.Errorf("large need tie: credit=%d pin=%v ok=%v, want 500 on slot 0 (1048576)", got, pin, ok)
+			}
+		})
+	}
+	// Strictly higher cached_tokens always beats smaller n_ctx.
+	higherBig := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":1,"state":"idle","n_ctx":1048576,"cached_tokens":600,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[600]}},`+
+		`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":500,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[500]}}]}`)
+	if got, pin, ok := Credit(higherBig, chain, Fit{PromptTokens: 2000, NeedTokens: 10000}, nil); !ok || got != 600 || pin.ID != 0 {
+		t.Errorf("higher credit on larger slot: credit=%d pin=%v ok=%v, want 600 on slot 0", got, pin, ok)
+	}
+}
+
+func TestPinForHeterogeneousSlotCtxAndTransitivity(t *testing.T) {
+	// Slot 0 is 1048576 and completely empty; slots 1 and 2 are 204800 and hold cached prefixes.
+	// A small uncredited request must still pick among the fitting 204800 slots (picking slot 2 with
+	// fewer cached tokens) rather than occupying the empty 1048576 slot.
+	s := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":1,"state":"idle","n_ctx":1048576,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":900,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[900]}},`+
+		`{"id":2,"epoch":5,"state":"idle","n_ctx":204800,"cached_tokens":100,"reuse":"full_resident_prefix","prefix":{"hashes":["b2c3d4e5f60718a1"],"tokens":[100]}}]}`)
+
+	if pin, ok := PinFor(s, Fit{PromptTokens: 1000, NeedTokens: 9192}, nil); !ok || pin.ID != 2 {
+		t.Fatalf("small uncredited pin = %v/%v, want slot 2 (204800)", pin, ok)
+	}
+	// Exact boundary at NeedTokens == 204800 fits 204800; NeedTokens == 204801 escalates to 1048576.
+	if pin, ok := PinFor(s, Fit{PromptTokens: 200000, NeedTokens: 204800}, nil); !ok || pin.ID != 2 {
+		t.Fatalf("NeedTokens 204800 pin = %v/%v, want slot 2 (204800)", pin, ok)
+	}
+	if pin, ok := PinFor(s, Fit{PromptTokens: 200000, NeedTokens: 204801}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("NeedTokens 204801 pin = %v/%v, want slot 0 (1048576)", pin, ok)
+	}
+	// PromptTokens+1 floor when NeedTokens is 0: 204799 -> 204800 fits slot 2; 204800 -> 204801 escalates to slot 0.
+	if pin, ok := PinFor(s, Fit{PromptTokens: 204799}, nil); !ok || pin.ID != 2 {
+		t.Fatalf("PromptTokens 204799 pin = %v/%v, want slot 2 (204800)", pin, ok)
+	}
+	if pin, ok := PinFor(s, Fit{PromptTokens: 204800}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("PromptTokens 204800 pin = %v/%v, want slot 0 (1048576)", pin, ok)
+	}
+	// When all 204800 slots are spent, a small request falls back to the 1048576 slot.
+	spentSmall := func(id int64, _ uint64) bool { return id == 1 || id == 2 }
+	if pin, ok := PinFor(s, Fit{PromptTokens: 1000, NeedTokens: 9192}, spentSmall); !ok || pin.ID != 0 {
+		t.Fatalf("with 204800 slots spent, pin = %v/%v, want slot 0 (1048576)", pin, ok)
+	}
+	// When the 1048576 slot is busy ("decode"), a 250000-token request finds no fitting idle slot
+	// and goes unpinned instead of pinning an undersized 204800 slot.
+	busyBig := mustParseSignals(t, `{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[`+
+		`{"id":0,"epoch":1,"state":"decode","n_ctx":1048576,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null},`+
+		`{"id":1,"epoch":2,"state":"idle","n_ctx":204800,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}]}`)
+	if pin, ok := PinFor(busyBig, Fit{PromptTokens: 250000, NeedTokens: 258192}, nil); ok {
+		t.Fatalf("busy largest slot: got pin %v, want unpinned", pin)
+	}
+	// MinSlotCtx boundary on PinFor (including missing n_ctx).
+	if pin, ok := PinFor(s, Fit{MinSlotCtx: 204800}, nil); !ok || pin.ID != 2 {
+		t.Fatalf("MinSlotCtx 204800: pin = %v/%v, want slot 2", pin, ok)
+	}
+	if pin, ok := PinFor(s, Fit{MinSlotCtx: 204801}, nil); !ok || pin.ID != 0 {
+		t.Fatalf("MinSlotCtx 204801: pin = %v/%v, want slot 0", pin, ok)
+	}
+	if pin, ok := PinFor(s, Fit{MinSlotCtx: 1048577}, nil); ok {
+		t.Fatalf("MinSlotCtx 1048577: got pin %v, want unpinned", pin)
+	}
+
+	// Mixed HasNCtx=true and HasNCtx=false slots: every permutation of 3 slots picks the same winner.
+	entries := []string{
+		`{"id":0,"epoch":9,"state":"idle","n_ctx":100,"cached_tokens":50,"reuse":"full_resident_prefix","prefix":{"hashes":["a1b2c3d4e5f60718"],"tokens":[50]}}`,
+		`{"id":1,"epoch":1,"state":"idle","cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}`,
+		`{"id":2,"epoch":2,"state":"idle","n_ctx":200,"cached_tokens":0,"reuse":"full_resident_prefix","prefix":null}`,
+	}
+	perms := [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for _, p := range perms {
+		mixed := mustParseSignals(t, fmt.Sprintf(`{"schema_version":5,"instance":"9c41e07a5b3d2f18","draining":false,"slots":[%s,%s,%s]}`,
+			entries[p[0]], entries[p[1]], entries[p[2]]))
+		if pin, ok := PinFor(mixed, Fit{}, nil); !ok || pin.ID != 0 {
+			t.Fatalf("perm %v: pin = %v/%v, want slot 0 (smallest known n_ctx=100)", p, pin, ok)
+		}
+		if pin, ok := PinFor(mixed, Fit{MinSlotCtx: 1}, nil); !ok || pin.ID != 0 {
+			t.Fatalf("perm %v with MinSlotCtx=1: pin = %v/%v, want slot 0", p, pin, ok)
+		}
+		if pin, ok := PinFor(mixed, Fit{MinSlotCtx: 150}, nil); !ok || pin.ID != 2 {
+			t.Fatalf("perm %v with MinSlotCtx=150: pin = %v/%v, want slot 2 (slot without n_ctx must be skipped)", p, pin, ok)
+		}
+	}
+}
+
+func mustParseSignals(t *testing.T, raw string) *Signals {
+	t.Helper()
+	s, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("parse signals: %v", err)
+	}
+	return s
 }
