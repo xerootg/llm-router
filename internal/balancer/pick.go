@@ -90,7 +90,8 @@ func score(v View, r Request, s BackendSignals, w ScorerWeights, latency float64
 	}
 	var cache, queue float64
 	if w.PrefixCache > 0 {
-		cache = min(float64(s.CachedPrefix)/max(float64(r.PromptTokens), 1), 1)
+		prompt := max(r.PromptTokens, r.MinSlotCtx-1)
+		cache = min(float64(s.CachedPrefix)/max(float64(prompt), 1), 1)
 	}
 	if w.Queue > 0 {
 		queue = float64(s.FreeSlots) / float64(s.FreeSlots+s.BusySlots+1)
@@ -159,7 +160,8 @@ func predictedSeconds(r Request, s BackendSignals) (seconds float64, ok bool) {
 	if s.PrefillTokS <= 0 || s.DecodeTokS <= 0 {
 		return 0, false
 	}
-	uncached := max(float64(r.PromptTokens-s.CachedPrefix), 0)
+	prompt := max(r.PromptTokens, r.MinSlotCtx-1)
+	uncached := max(float64(prompt-s.CachedPrefix), 0)
 	output := max(min(r.ExpectedOutputTokens, r.NeedTokens-r.PromptTokens), 0)
 	return uncached/s.PrefillTokS + float64(output)/s.DecodeTokS, true
 }

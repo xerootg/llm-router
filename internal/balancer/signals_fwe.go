@@ -172,9 +172,14 @@ func (s *fweSignals) Signals(views []View, r Request) map[string]BackendSignals 
 		// scores from the engine's rates, but earns no credit and spends no
 		// slot, so a stream of them cannot pin the backend's slots shut.
 		if r.Pinnable && !r.Unpinned[name] {
-			if tokens, pin, ok := fwesignals.Credit(body, r.Chain, spentFn); ok {
+			fit := fwesignals.Fit{
+				PromptTokens: r.PromptTokens,
+				NeedTokens:   r.NeedTokens,
+				MinSlotCtx:   r.MinSlotCtx,
+			}
+			if tokens, pin, ok := fwesignals.Credit(body, r.Chain, fit, spentFn); ok {
 				sig.CachedPrefix, sig.Pin, sig.Pinned = tokens, pin, true
-			} else if pin, ok := fwesignals.PinFor(body, spentFn); ok {
+			} else if pin, ok := fwesignals.PinFor(body, fit, spentFn); ok {
 				sig.Pin, sig.Pinned = pin, true
 			}
 		}

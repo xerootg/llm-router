@@ -265,7 +265,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rl.add("queued_ms", lease.Queued.Milliseconds())
 		}
 		var retry retryKind
-		rl.status, retry = p.forward(w, r, body, id, lease, rl, start)
+		var conflictNCtx int
+		rl.status, retry, conflictNCtx = p.forward(w, r, body, id, lease, ask.MinSlotCtx, rl, start)
 		switch retry {
 		case retryNone:
 			return
@@ -273,12 +274,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.mRetries.Inc(lease.Backend)
 			ask.Exclude[lease.Backend] = true
 		case retrySlotConflict:
-			// The engine refused the pin: the request goes back to the same
-			// backend, pinned to another slot if an idle one is still
-			// unspent. Once the conflicts say the poll's picture is stale,
-			// the request is sent there unpinned and uncredited — it still
-			// takes a slot at the engine's own choice, and the conversation
-			// stays on the backend it was headed for.
+			// The engine refused the pin: when slot_ctx reports the refused
+			// slot's n_ctx, raise ask.MinSlotCtx past it so the next Acquire
+			// skips every slot up to that size (and spills or queues if no
+			// larger slot is free on that backend). Once repeated conflicts say
+			// the poll's picture is stale, the request goes unpinned and
+			// uncredited so the engine places it directly.
+			if conflictNCtx > 0 {
+				ask.MinSlotCtx = max(ask.MinSlotCtx, conflictNCtx+1)
+			}
 			conflicts[lease.Backend]++
 			if conflicts[lease.Backend] >= maxSlotConflicts {
 				ask.Unpinned[lease.Backend] = true
@@ -408,7 +412,7 @@ func (p *Proxy) setRelayHeaders(h http.Header, resp *http.Response, lease *balan
 // before anything was sent to the client. start is when the client's request
 // arrived: the first byte of the answer measures queue wait, tokenization
 // and prefill together.
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, rl *requestLog, start time.Time) (int, retryKind) {
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id string, lease *balancer.Lease, minSlotCtx int, rl *requestLog, start time.Time) (int, retryKind, int) {
 	served := false
 	defer func() { lease.Release(served) }()
 
@@ -426,7 +430,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			// pin is given back, or the slot would sit spent for nothing.
 			lease.NotAdmitted()
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_request", err.Error())
-			return http.StatusBadRequest, retryNone
+			return http.StatusBadRequest, retryNone, 0
 		}
 		send = pinned
 	}
@@ -441,7 +445,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			lease.NotAdmitted()
 		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "bad_request", err.Error())
-		return http.StatusBadRequest, retryNone
+		return http.StatusBadRequest, retryNone, 0
 	}
 	out.Header = r.Header.Clone()
 	removeHop(out.Header)
@@ -468,12 +472,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 		switch {
 		case r.Context().Err() != nil:
 			rl.add("error", "client disconnected before the response")
-			return 499, retryNone
+			return 499, retryNone, 0
 		case context.Cause(ctx) == errIdle:
 			p.mUpstream.Inc(lease.Backend, "idle_timeout")
 			rl.add("error", "upstream idle timeout before response headers")
 			writeError(w, http.StatusGatewayTimeout, "server_error", "upstream_timeout", "the backend did not answer in time")
-			return http.StatusGatewayTimeout, retryNone
+			return http.StatusGatewayTimeout, retryNone, 0
 		case isDialError(err):
 			// The request never reached the engine, so the pin it was
 			// granted cannot take effect.
@@ -481,31 +485,40 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			p.mUpstream.Inc(lease.Backend, "connect")
 			p.bal.ConnectFailed(lease.Backend)
 			p.log.Warn("connect failed, trying the next backend", "id", id, "backend", lease.Backend, "error", err)
-			return 0, retryConnect
+			return 0, retryConnect, 0
 		default:
 			p.mUpstream.Inc(lease.Backend, "request")
 			rl.add("error", err.Error())
 			writeError(w, http.StatusBadGateway, "server_error", "upstream_error", "the backend failed: "+err.Error())
-			return http.StatusBadGateway, retryNone
+			return http.StatusBadGateway, retryNone, 0
 		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	// A 409 for a pinned request is read before any header is written. A
-	// slot conflict means the pin was refused: the pair stays spent, so the
-	// caller's re-decide picks a different slot instead of sending the same
-	// dead pin twice. Any other 409 is relayed as the engine answered it,
-	// and proves the request was never admitted.
+	// slot conflict means the pin was refused: for epoch, busy and instance
+	// mismatches the pair stays spent so re-decide picks a different slot;
+	// for slot_ctx with a reported n_ctx that raises this request's floor,
+	// the engine left the slot untouched at its epoch so the pin is returned
+	// for smaller requests while ask.MinSlotCtx excludes <= n_ctx slots here.
+	// Any other 409 is relayed as the engine answered it and unspends the pin.
 	if lease.Pinned && resp.StatusCode == http.StatusConflict {
 		// A read error before a complete conflict object arrives makes
 		// readSlotConflict return false so the body falls to the relay loop
 		// below; if a complete conflict object was already read, retrying is
 		// still right.
 		conflict, _ := io.ReadAll(io.LimitReader(resp.Body, maxConflictBody))
-		if code, ok := readSlotConflict(conflict); ok {
+		if code, slotNCtx, ok := readSlotConflict(conflict); ok {
 			p.mSlotConflicts.Inc(lease.Backend, conflictCode(code))
 			rl.add("slot_conflict", code)
-			return 0, retrySlotConflict
+			reportedNCtx := 0
+			if code == "slot_ctx" && slotNCtx > 0 {
+				reportedNCtx = slotNCtx
+				if slotNCtx+1 > minSlotCtx {
+					lease.NotAdmitted()
+				}
+			}
+			return 0, retrySlotConflict, reportedNCtx
 		}
 		resp.Body = struct {
 			io.Reader
@@ -573,12 +586,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			timer.Reset(idle)
 			if _, werr := w.Write(buf[:k]); werr != nil {
 				rl.add("bytes", n, "error", "client disconnected during the response")
-				return 499, retryNone
+				return 499, retryNone, 0
 			}
 			n += int64(k)
 			if ferr := rc.Flush(); ferr != nil {
 				rl.add("bytes", n, "error", "client disconnected during the response")
-				return 499, retryNone
+				return 499, retryNone, 0
 			}
 		}
 		if rerr == io.EOF {
@@ -615,7 +628,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 			rl.add("bytes", n)
 			if r.Context().Err() != nil {
 				rl.add("error", "client disconnected during the response")
-				return 499, retryNone
+				return 499, retryNone, 0
 			}
 			kind := "stream"
 			if context.Cause(ctx) == errIdle {
@@ -630,5 +643,5 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, body []byte, id 
 	}
 	rl.add("bytes", n)
 	served = resp.StatusCode < 400
-	return resp.StatusCode, retryNone
+	return resp.StatusCode, retryNone, 0
 }

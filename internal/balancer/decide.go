@@ -110,6 +110,9 @@ type Request struct {
 	// slots kept conflicting with a pin it sent). The backends' rates still
 	// reach the scorers.
 	Unpinned map[string]bool
+	// MinSlotCtx is a strict lower bound on slot n_ctx learned from a prior
+	// 409 slot_ctx refusal (refused_n_ctx + 1); 0 before any refusal.
+	MinSlotCtx int
 }
 
 // Decision is the routing outcome.
@@ -165,7 +168,7 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 	if known && float64(r.PromptTokens) > float64(maxAll)*slack {
 		return Decision{Action: Reject, Index: -1, Reason: ReasonTooLarge}
 	}
-	need := max(r.NeedTokens, r.PromptTokens)
+	need := max(r.NeedTokens, r.PromptTokens, r.MinSlotCtx)
 	if known && need > maxAll {
 		// The backend stops at its context; a slot as large as possible is the best fit.
 		need = maxAll
@@ -201,7 +204,7 @@ func Decide(views []View, r Request, p Policy, sig map[string]BackendSignals) De
 		// whatever its free slots (the backend keeps a reserve for priority clients).
 		// The prompt is clamped like need above: an estimate within the reject
 		// slack of the largest slot must route, since waiting cannot make it fit.
-		prompt := r.PromptTokens
+		prompt := max(r.PromptTokens, r.MinSlotCtx)
 		if known {
 			prompt = min(prompt, maxAll)
 		}

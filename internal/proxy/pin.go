@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 
 	"github.com/xerootg/llm-router/internal/fwesignals"
 )
@@ -16,10 +18,11 @@ import (
 // slots faster than the signals poll shows it.
 const maxSlotConflicts = 2
 
-// isPinnablePath reports whether the request path is one of the endpoints
-// the scheduler-signals contract defines fwe_slot on. Other slot paths
-// (such as embeddings or rerank) are not part of §Slot pinning and must not
-// carry fwe_slot or spend a conversation slot's epoch.
+// isPinnablePath reports whether the router attaches fwe_slot on path. Only
+// OpenAI chat and text completions are pinned by the router: POST /v1/messages
+// reuses in-slot token prefixes at engine admission without publishing an
+// OpenAI prefix chain in signals, and non-generation paths (embeddings, rerank)
+// are not part of §Slot pinning and must not spend a conversation slot's epoch.
 func isPinnablePath(path string) bool {
 	return path == "/v1/chat/completions" || path == "/v1/completions"
 }
@@ -95,32 +98,45 @@ func hasTopLevelKey(body []byte, key string) (bool, error) {
 }
 
 // slotConflict is the part of a 409 body that says the engine refused the
-// pin: the slot moved before the request could take it.
+// pin: the slot moved, was busy, or could not fit the tokenized prompt.
 type slotConflict struct {
 	Error struct {
-		Type string `json:"type"`
-		Code string `json:"code"`
+		Type string          `json:"type"`
+		Code string          `json:"code"`
+		Slot json.RawMessage `json:"slot"`
 	} `json:"error"`
 }
 
 // readSlotConflict parses the body of a 409 response, up to the size the
-// caller read; ok is true when it names a slot conflict.
-func readSlotConflict(body []byte) (code string, ok bool) {
+// caller read; ok is true when it names a slot conflict. When error.slot
+// carries a positive integer n_ctx below math.MaxInt (as on slot_ctx refusals),
+// slotNCtx reports that slot window; otherwise slotNCtx is 0.
+func readSlotConflict(body []byte) (code string, slotNCtx int, ok bool) {
 	var c slotConflict
 	if json.Unmarshal(body, &c) != nil {
-		return "", false
+		return "", 0, false
 	}
 	if c.Error.Type != "slot_conflict" {
-		return "", false
+		return "", 0, false
 	}
-	return c.Error.Code, true
+	if len(c.Error.Slot) > 0 {
+		var slot struct {
+			NCtx json.RawMessage `json:"n_ctx"`
+		}
+		if json.Unmarshal(c.Error.Slot, &slot) == nil {
+			if n, err := strconv.ParseInt(string(slot.NCtx), 10, 64); err == nil && n > 0 && n < int64(math.MaxInt) {
+				slotNCtx = int(n)
+			}
+		}
+	}
+	return c.Error.Code, slotNCtx, true
 }
 
 // conflictCode bounds the metric's label set: the engine's slot-conflict
 // codes pass through, anything else (including none) records as "other".
 func conflictCode(code string) string {
 	switch code {
-	case "slot_instance", "slot_epoch", "slot_busy":
+	case "slot_instance", "slot_epoch", "slot_busy", "slot_ctx":
 		return code
 	default:
 		return "other"
