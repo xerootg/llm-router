@@ -151,7 +151,11 @@ func (f *fakeFwe) conflictBody() string {
 		return fmt.Sprintf(`{"error":{"type":"slot_conflict","code":%q,"slot":{"id":2,"epoch":3,"busy":false,"n_ctx":%d}}}`,
 			f.conflictCode, f.conflictSlotNCtx)
 	}
-	return `{"error":{"type":"slot_conflict","code":"` + f.conflictCode + `"}}`
+	if f.conflictCode == "slot_instance" {
+		return `{"error":{"type":"slot_conflict","code":"slot_instance"}}`
+	}
+	return fmt.Sprintf(`{"error":{"type":"slot_conflict","code":%q,"slot":{"id":2,"epoch":3,"busy":false}}}`,
+		f.conflictCode)
 }
 
 // cacheNValue reads the cache_n the final chunk reports.
@@ -1098,7 +1102,7 @@ func TestSlotConflictEdgesNonCtxCodeMissingNCtxAndMonotonicFloor(t *testing.T) {
 		f.freeze()
 		f.mu.Lock()
 		f.conflictCode = "slot_ctx"
-		f.conflictSlotNCtx = 0 // omit slot.n_ctx
+		f.conflictSlotNCtx = 0 // slot object carries id/epoch/busy without n_ctx
 		f.mu.Unlock()
 		// Only slot 2 moved on; slot 3 at epoch 3 is still valid.
 		f.advanceEpoch(2)
@@ -1128,8 +1132,9 @@ func TestSlotConflictEdgesNonCtxCodeMissingNCtxAndMonotonicFloor(t *testing.T) {
 		// Backend A holds a matching prefix on its idle 204800 slot 1 (while its 1048576 slot 0 is busy),
 		// so Attempt 1 routes to Backend A, receives 409 slot_ctx (n_ctx: 204800), and sets ask.MinSlotCtx=204801.
 		// Attempt 2 spills to Backend B ([1048576, 131072, 65536]) and pins slot 0 (1048576), which answers with a
-		// smaller 409 slot_ctx (n_ctx: 65536). Because ask.MinSlotCtx stays 204801 (max(204801, 65537)), Attempt 3
-		// on Backend B skips its idle 131072 slot 1 and goes unpinned immediately -> 200 OK.
+		// synthetic smaller 409 slot_ctx (n_ctx: 65536) to exercise max(ask.MinSlotCtx, n_ctx+1). Because
+		// ask.MinSlotCtx stays 204801 (rather than dropping to 65537), Attempt 3 on Backend B skips its idle
+		// 131072 slot 1 and goes unpinned immediately -> 200 OK.
 		const prompt = "monotonic floor check"
 		hashes, err := json.Marshal(fwesignals.Chain(chatBody(false, prompt), ""))
 		if err != nil {

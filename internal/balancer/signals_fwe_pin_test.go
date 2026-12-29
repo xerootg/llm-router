@@ -413,8 +413,8 @@ backends:
 	})
 	dOutgrown := b.decideLocked(Ask{PromptTokens: 250000, NeedTokens: 250100, Chain: chainA, Pinnable: true}, *now)
 	b.mu.Unlock()
-	if sigPromptOnly["slowfwe"].CachedPrefix != 0 || sigPromptOnly["slowfwe"].Pin.ID != 0 {
-		t.Fatalf("PromptTokens-only signal on slowfwe = %+v, want credit 0 on slot 0 (1048576)", sigPromptOnly["slowfwe"])
+	if sigPromptOnly["slowfwe"].CachedPrefix != 0 || !sigPromptOnly["slowfwe"].Pinned || sigPromptOnly["slowfwe"].Pin.ID != 0 {
+		t.Fatalf("PromptTokens-only signal on slowfwe = %+v, want credit 0 pinned on slot 0 (1048576)", sigPromptOnly["slowfwe"])
 	}
 	if !sigNeedOnly["fastfwe"].Pinned || sigNeedOnly["fastfwe"].Pin.ID != 0 {
 		t.Fatalf("NeedTokens-only signal on fastfwe = %+v, want pin on slot 0 (1048576)", sigNeedOnly["fastfwe"])

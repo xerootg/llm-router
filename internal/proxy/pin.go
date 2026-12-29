@@ -124,11 +124,8 @@ func readSlotConflict(body []byte) (code string, slotNCtx int, ok bool) {
 			NCtx json.RawMessage `json:"n_ctx"`
 		}
 		if json.Unmarshal(c.Error.Slot, &slot) == nil {
-			raw := bytes.TrimSpace(slot.NCtx)
-			if len(raw) > 0 && raw[0] != '"' {
-				if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil && n > 0 && n < int64(math.MaxInt) {
-					slotNCtx = int(n)
-				}
+			if n, err := strconv.ParseInt(string(slot.NCtx), 10, 64); err == nil && n > 0 && n < int64(math.MaxInt) {
+				slotNCtx = int(n)
 			}
 		}
 	}

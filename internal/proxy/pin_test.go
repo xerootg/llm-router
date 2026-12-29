@@ -80,7 +80,10 @@ func TestReadSlotConflict(t *testing.T) {
 		want bool
 	}{
 		{"slot conflict", `{"error":{"type":"slot_conflict","code":"slot_epoch"}}`, "slot_epoch", 0, true},
+		{"slot conflict engine epoch shape", `{"error":{"type":"slot_conflict","code":"slot_epoch","slot":{"id":1,"epoch":5,"busy":false}}}`, "slot_epoch", 0, true},
+		{"slot conflict engine busy shape", `{"error":{"type":"slot_conflict","code":"slot_busy","slot":{"id":1,"epoch":5,"busy":true}}}`, "slot_busy", 0, true},
 		{"slot conflict with n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"id":1,"epoch":4,"busy":false,"n_ctx":204800}}}`, "slot_ctx", 204800, true},
+		{"slot conflict n_ctx 1", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"id":1,"epoch":4,"busy":false,"n_ctx":1}}}`, "slot_ctx", 1, true},
 		{"slot conflict zero n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":0}}}`, "slot_ctx", 0, true},
 		{"slot conflict negative n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":-5}}}`, "slot_ctx", 0, true},
 		{"slot conflict float n_ctx", `{"error":{"type":"slot_conflict","code":"slot_ctx","slot":{"n_ctx":204800.5}}}`, "slot_ctx", 0, true},
