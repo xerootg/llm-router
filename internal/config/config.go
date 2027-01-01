@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -74,6 +76,15 @@ type Config struct {
 	Shutdown    Shutdown    `yaml:"shutdown"`
 	Clients     []Client    `yaml:"clients"`
 	Backends    []Backend   `yaml:"backends"`
+	// BackendsFile names an optional separate YAML file holding the
+	// `backends:` list instead of this config, so static router policy can
+	// live in version control while an operator owns backend membership in
+	// its own file (for example a separately rolled-out ConfigMap). It is
+	// mutually exclusive with the inline `backends` key, and a relative path
+	// resolves against the directory of the config file. Both files are read
+	// once at startup; changing membership means restarting (or rolling) the
+	// router.
+	BackendsFile string `yaml:"backends_file"`
 
 	// AdminKeyHash is the hex SHA-256 of the admin key, resolved from
 	// AdminKeyEnv. Empty when no key is configured; the raw key is never kept.
@@ -354,23 +365,84 @@ type Capacity struct {
 	ObserveTimeout Duration `yaml:"observe_timeout"`
 }
 
+// backendsFileDoc is the document a BackendsFile must hold: the same backend
+// entries as the inline key, under a top-level `backends:`.
+type backendsFileDoc struct {
+	Backends []Backend `yaml:"backends"`
+}
+
+// loadBackendsFile reads and strictly decodes a backends_file: unknown fields
+// are rejected and a second YAML document after the first is an error, so a
+// concatenated or half-written file fails at startup instead of silently
+// routing to a subset of the fleet. An empty file decodes to no backends and
+// is reported by the usual validation.
+func loadBackendsFile(path string, readFile func(string) ([]byte, error)) ([]Backend, error) {
+	raw, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("backends_file %q: %w", path, err)
+	}
+	var doc backendsFileDoc
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse backends_file %q: %w", path, err)
+	}
+	var extra backendsFileDoc
+	switch err := dec.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return nil, fmt.Errorf("parse backends_file %q: %w", path, err)
+	default:
+		return nil, fmt.Errorf("parse backends_file %q: more than one YAML document", path)
+	}
+	return doc.Backends, nil
+}
+
 // Load reads, defaults and validates a config file. Environment variables named
-// in the file are resolved here.
+// in the file are resolved here. A relative backends_file resolves against the
+// config file's directory; client key_file paths are used as given.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return Parse(raw, os.Getenv, os.ReadFile)
+	return parse(raw, os.Getenv, os.ReadFile, filepath.Dir(path))
 }
 
 // Parse is Load without the file system and environment, for tests.
 func Parse(raw []byte, getenv func(string) string, readFile func(string) ([]byte, error)) (*Config, error) {
+	return parse(raw, getenv, readFile, "")
+}
+
+// parse decodes, defaults and validates the config document; baseDir resolves
+// a relative backends_file (empty for Parse, which takes the path as given).
+func parse(raw []byte, getenv func(string) string, readFile func(string) ([]byte, error), baseDir string) (*Config, error) {
 	var c Config
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if p := c.BackendsFile; p != "" {
+		if strings.TrimSpace(p) == "" {
+			return nil, errors.New("backends_file must not be blank")
+		}
+		if len(c.Backends) > 0 {
+			return nil, errors.New("config: set either backends or backends_file, not both")
+		}
+		if baseDir != "" && !filepath.IsAbs(p) {
+			p = filepath.Join(baseDir, p)
+		}
+		if readFile == nil {
+			return nil, fmt.Errorf("backends_file %q: set but no file reader configured", p)
+		}
+		backends, err := loadBackendsFile(p, readFile)
+		if err != nil {
+			return nil, err
+		}
+		// Loaded before defaults and validation so backends from the file
+		// are treated exactly like inline ones.
+		c.Backends = backends
 	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {

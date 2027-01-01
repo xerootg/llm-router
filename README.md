@@ -104,6 +104,29 @@ backends:                                 # preference order
 
 Adding a machine is one more entry under `backends`.
 
+### Backend membership in a separate file
+
+`backends_file` names a separate YAML file that holds the `backends:` list
+instead of the config itself, so static policy (scorers, clients, timeouts) can
+live in version control while an operator owns backend membership in its own
+file — for example a separately rolled-out ConfigMap.
+
+```yaml
+backends_file: backends.yaml   # mutually exclusive with the backends: key
+```
+
+The file must hold the same entries under a top-level `backends:` key; the
+router applies the same defaults and validation to them as to inline backends.
+Set either `backends` or `backends_file`, not both. A relative path resolves
+against the directory of the config file. The file is decoded strictly (unknown
+fields and a second YAML document are errors), so a bad rollout fails at
+startup, and `-check` validates both files.
+
+Config and `backends_file` are read at startup only. To change membership,
+update the file and restart or roll the router — in Kubernetes, a pod-template
+checksum annotation over both files swaps membership cleanly, while
+`shutdown.delay` and `shutdown.drain_timeout` drain the active streams.
+
 ### llama-server requirements
 
 - `/health` is public. `/slots` is enabled by default (`--no-slots` turns it off) and needs the API key
