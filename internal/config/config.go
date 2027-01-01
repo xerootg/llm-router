@@ -387,7 +387,7 @@ func loadBackendsFile(path string, readFile func(string) ([]byte, error)) ([]Bac
 	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse backends_file %q: %w", path, err)
 	}
-	var extra backendsFileDoc
+	var extra yaml.Node
 	switch err := dec.Decode(&extra); {
 	case errors.Is(err, io.EOF):
 	case err != nil:
@@ -424,10 +424,14 @@ func parse(raw []byte, getenv func(string) string, readFile func(string) ([]byte
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	if p := c.BackendsFile; p != "" {
-		if strings.TrimSpace(p) == "" {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
 			return nil, errors.New("backends_file must not be blank")
 		}
-		if len(c.Backends) > 0 {
+		if trimmed != p {
+			return nil, errors.New("backends_file must not have leading or trailing whitespace")
+		}
+		if c.Backends != nil {
 			return nil, errors.New("config: set either backends or backends_file, not both")
 		}
 		if baseDir != "" && !filepath.IsAbs(p) {
@@ -442,6 +446,7 @@ func parse(raw []byte, getenv func(string) string, readFile func(string) ([]byte
 		}
 		// Loaded before defaults and validation so backends from the file
 		// are treated exactly like inline ones.
+		c.BackendsFile = p
 		c.Backends = backends
 	}
 	c.applyDefaults()

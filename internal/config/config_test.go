@@ -376,6 +376,11 @@ func TestBackendsFileErrors(t *testing.T) {
 			bf:   good,
 			want: "config: set either backends or backends_file, not both",
 		},
+		"empty inline backends and backends_file": {
+			cfg:  "backends: []\nbackends_file: f.yaml\n",
+			bf:   good,
+			want: "config: set either backends or backends_file, not both",
+		},
 		"blank": {
 			cfg:  "backends_file: \"   \"\n",
 			want: "backends_file must not be blank",
@@ -383,6 +388,11 @@ func TestBackendsFileErrors(t *testing.T) {
 		"whitespace": {
 			cfg:  "backends_file: \" \\t \"\n",
 			want: "backends_file must not be blank",
+		},
+		"padded path": {
+			cfg:  "backends_file: \" f.yaml \"\n",
+			bf:   good,
+			want: "backends_file must not have leading or trailing whitespace",
 		},
 		"missing file": {
 			readErr: os.ErrNotExist,
@@ -407,6 +417,10 @@ func TestBackendsFileErrors(t *testing.T) {
 		},
 		"trailing document": {
 			bf:   good + "---\n" + good,
+			want: "more than one YAML document",
+		},
+		"trailing scalar document": {
+			bf:   good + "---\n- stray\n",
 			want: "more than one YAML document",
 		},
 		"fwe without scorers": {
@@ -473,6 +487,9 @@ func TestLoadBackendsFilePaths(t *testing.T) {
 	}
 	if len(c.Backends) != 1 || c.Backends[0].Name != "real" {
 		t.Fatalf("relative backends_file: %+v", c.Backends)
+	}
+	if wantPath := filepath.Join(sub, "backends.yaml"); c.BackendsFile != wantPath {
+		t.Fatalf("resolved BackendsFile = %q, want %q", c.BackendsFile, wantPath)
 	}
 	c, err = Load(filepath.Join(root, "config-abs.yaml"))
 	if err != nil {
