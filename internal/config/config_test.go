@@ -423,6 +423,10 @@ func TestBackendsFileErrors(t *testing.T) {
 			bf:   good + "---\n- stray\n",
 			want: "more than one YAML document",
 		},
+		"malformed trailing document": {
+			bf:   good + "---\n: bad: [\n",
+			want: "parse backends_file",
+		},
 		"fwe without scorers": {
 			cfg:  "backends_file: f.yaml\n",
 			bf:   "backends:\n  - {name: a, url: 'http://a.example', signals: fwe}\n",
