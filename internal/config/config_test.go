@@ -3,7 +3,10 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -290,6 +293,214 @@ func TestPlacementExpectedOutputTokens(t *testing.T) {
 	}
 	if _, err := Parse([]byte("placement: {scorers: {latency: 1}, expected_output_tokens: -1}\n"+backends), env(nil), os.ReadFile); err == nil {
 		t.Error("a negative expected_output_tokens parsed, want an error")
+	}
+}
+
+// Backends from backends_file get the same defaults, validation and key
+// resolution as inline backends: the file is loaded before applyDefaults,
+// validate and resolve run. The fixture pairs a static config (scorers, poll
+// key, clients) with an operator-rendered backends.yaml (an fwe backend with
+// reserve and capacity fallback, a minimal entry, a tuned one).
+func TestBackendsFile(t *testing.T) {
+	const cfg = `
+poll_api_key_env: POLL
+placement: {scorers: {queue: 1, latency: 2}}
+clients:
+  - {name: vip, key_env: VIP_KEY, priority: true}
+backends_file: backends.yaml
+`
+	const bf = `
+backends:
+  - name: large
+    url: http://large.example:8080/
+    reserve_slots: 1
+    signals: fwe
+    api_key_env: LARGE_KEY
+    capacity: {fallback_slots: 4, fallback_slot_ctx: 262144}
+  - name: minimal
+    url: http://minimal.example:8080
+  - name: tuned
+    url: http://tuned.example:8080/prefix
+    seed_prefill_tok_per_s: 900
+    seed_decode_tok_per_s: 60
+    health: {rise: 2, initial: down}
+`
+	readFile := func(p string) ([]byte, error) {
+		if p == "backends.yaml" {
+			return []byte(bf), nil
+		}
+		return nil, fmt.Errorf("unexpected read of %q", p)
+	}
+	c, err := Parse([]byte(cfg), env(map[string]string{"POLL": "pk", "VIP_KEY": "v", "LARGE_KEY": "lk"}), readFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Backends) != 3 {
+		t.Fatalf("loaded %d backends, want 3", len(c.Backends))
+	}
+	large, minimal, tuned := c.Backends[0], c.Backends[1], c.Backends[2]
+	if large.APIKey != "lk" || large.ReserveSlots != 1 || large.Signals != "fwe" ||
+		large.Capacity.FallbackSlots != 4 || large.Capacity.FallbackSlotCtx != 262144 {
+		t.Fatalf("large: %+v", large)
+	}
+	if large.Health.Fall != 3 || large.Health.Rise != 12 || large.Health.Interval.D() != 10*time.Second {
+		t.Fatalf("large health defaults: %+v", large.Health)
+	}
+	if minimal.APIKey != "pk" || minimal.Capacity.SlotsPath != "/slots" || minimal.Capacity.FallbackSlots != 1 {
+		t.Fatalf("minimal: %+v", minimal)
+	}
+	if tuned.SeedPrefillTokS != 900 || tuned.SeedDecodeTokS != 60 ||
+		tuned.Health.Rise != 2 || tuned.Health.Initial != "down" || tuned.ParsedURL.Path != "/prefix" {
+		t.Fatalf("tuned: %+v", tuned)
+	}
+	keys, err := c.ClientKeys(env(map[string]string{"VIP_KEY": "v"}), readFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !keys[HashKey("v")].Priority {
+		t.Fatalf("clients: %+v", keys)
+	}
+}
+
+func TestBackendsFileErrors(t *testing.T) {
+	const good = "backends:\n  - {name: a, url: 'http://a.example'}\n"
+	tests := map[string]struct {
+		cfg     string // config.yaml; defaults to backends_file: f.yaml
+		bf      string // content served for the backends_file read
+		readErr error  // read failure instead of content
+		want    string // substring of the error
+		isErr   error  // errors.Is target
+	}{
+		"both set": {
+			cfg:  "backends: [{name: b, url: 'http://b.example'}]\nbackends_file: f.yaml\n",
+			bf:   good,
+			want: "config: set either backends or backends_file, not both",
+		},
+		"empty inline backends and backends_file": {
+			cfg:  "backends: []\nbackends_file: f.yaml\n",
+			bf:   good,
+			want: "config: set either backends or backends_file, not both",
+		},
+		"blank": {
+			cfg:  "backends_file: \"   \"\n",
+			want: "backends_file must not be blank",
+		},
+		"whitespace": {
+			cfg:  "backends_file: \" \\t \"\n",
+			want: "backends_file must not be blank",
+		},
+		"padded path": {
+			cfg:  "backends_file: \" f.yaml \"\n",
+			bf:   good,
+			want: "backends_file must not have leading or trailing whitespace",
+		},
+		"missing file": {
+			readErr: os.ErrNotExist,
+			want:    `backends_file "f.yaml"`,
+			isErr:   os.ErrNotExist,
+		},
+		"empty backends list": {
+			bf:   "backends: []\n",
+			want: "at least one backend is required",
+		},
+		"empty file": {
+			bf:   "\n",
+			want: "at least one backend is required",
+		},
+		"unknown top-level key": {
+			bf:   "bogus: true\n" + good,
+			want: "field bogus not found",
+		},
+		"unknown backend field": {
+			bf:   "backends:\n  - {name: a, url: 'http://a.example', bogus: 1}\n",
+			want: "field bogus not found",
+		},
+		"trailing document": {
+			bf:   good + "---\n" + good,
+			want: "more than one YAML document",
+		},
+		"trailing scalar document": {
+			bf:   good + "---\n- stray\n",
+			want: "more than one YAML document",
+		},
+		"malformed trailing document": {
+			bf:   good + "---\n: bad: [\n",
+			want: "parse backends_file",
+		},
+		"fwe without scorers": {
+			cfg:  "backends_file: f.yaml\n",
+			bf:   "backends:\n  - {name: a, url: 'http://a.example', signals: fwe}\n",
+			want: "needs placement.scorers",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			if tc.cfg == "" {
+				tc.cfg = "backends_file: f.yaml\n"
+			}
+			readFile := func(string) ([]byte, error) {
+				if tc.readErr != nil {
+					return nil, tc.readErr
+				}
+				return []byte(tc.bf), nil
+			}
+			_, err := Parse([]byte(tc.cfg), env(nil), readFile)
+			if err == nil {
+				t.Fatal("parsed, want an error")
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not mention %q", err, tc.want)
+			}
+			if tc.isErr != nil && !errors.Is(err, tc.isErr) {
+				t.Errorf("error %q is not %v", err, tc.isErr)
+			}
+		})
+	}
+	if _, err := Parse([]byte("backends_file: f.yaml\n"), env(nil), nil); err == nil {
+		t.Error("backends_file with a nil reader parsed, want an error")
+	}
+}
+
+// Load resolves a relative backends_file against the config file's directory,
+// not the process working directory, and an absolute one as given.
+func TestLoadBackendsFilePaths(t *testing.T) {
+	root := t.TempDir()
+	cwd := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const real = "backends:\n  - {name: real, url: 'http://real.example'}\n"
+	const decoy = "backends:\n  - {name: decoy, url: 'http://decoy.example'}\n"
+	for path, content := range map[string]string{
+		filepath.Join(sub, "backends.yaml"):      real,
+		filepath.Join(root, "abs-backends.yaml"): real,
+		filepath.Join(cwd, "backends.yaml"):      decoy,
+		filepath.Join(root, "config.yaml"):       "backends_file: sub/backends.yaml\n",
+		filepath.Join(root, "config-abs.yaml"):   "backends_file: " + filepath.Join(root, "abs-backends.yaml") + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(cwd) // a cwd-resolved relative path would read the decoy file
+
+	c, err := Load(filepath.Join(root, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Backends) != 1 || c.Backends[0].Name != "real" {
+		t.Fatalf("relative backends_file: %+v", c.Backends)
+	}
+	if wantPath := filepath.Join(sub, "backends.yaml"); c.BackendsFile != wantPath {
+		t.Fatalf("resolved BackendsFile = %q, want %q", c.BackendsFile, wantPath)
+	}
+	c, err = Load(filepath.Join(root, "config-abs.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Backends) != 1 || c.Backends[0].Name != "real" {
+		t.Fatalf("absolute backends_file: %+v", c.Backends)
 	}
 }
 

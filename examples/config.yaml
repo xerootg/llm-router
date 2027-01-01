@@ -133,6 +133,17 @@ clients:
   #   key_sha256: "<hex sha256 of the key>"
 
 # Backends in preference order: the first one that has room gets the request.
+# Instead of this inline list you can name a separate file with backends_file
+# (set either backends or backends_file, not both): a YAML file holding the
+# same list under a top-level `backends:` key, so an operator can own backend
+# membership separately from this static policy. A relative path resolves
+# against the directory of this config file, the file is decoded strictly
+# (unknown fields and a second YAML document are errors), and -check validates
+# both files. Both files are read at startup only: to change membership, roll
+# the router (in Kubernetes a pod-template checksum annotation over the config
+# files swaps membership cleanly while shutdown.delay and shutdown.drain_timeout
+# drain the active streams).
+# backends_file: backends.yaml
 backends:
   - name: large              # example: the higher-quality model, preferred
     url: http://backend-a.example:8080
